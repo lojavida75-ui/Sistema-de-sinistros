@@ -1,0 +1,6 @@
+{
+  "name": "SinistroFlow Corretora",
+  "description": "Sistema de gestão de abertura e acompanhamento de sinistros para corretoras de seguros, com simulador WhatsApp, leitor inteligente de apólices e controle de prazos por seguradora.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
