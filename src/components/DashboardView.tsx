@@ -10,25 +10,44 @@ import {
   Plus,
   Trash2,
   CalendarClock,
+  AlertCircle,
+  Clock,
+  CheckCircle2,
+  MessageSquare,
 } from 'lucide-react';
 import {
   CLAIM_STAGES,
-  POLICY_TYPES,
   type ClaimRecord,
   type ClaimStage,
   type PolicyType,
+  type PolicyTypeDefinition,
   type WorkflowAutomationConfig,
 } from '../types/claims';
-import { computeSlaStatus, formatDateBR, isSeedTestClaim } from '../utils/storage';
+import {
+  computeSlaStatus,
+  formatDateBR,
+  getAllPolicyTypeNames,
+  isSeedTestClaim,
+} from '../utils/storage';
+import {
+  getClaimDisplayCoverage,
+  hasNarrowedCoverageDisplay,
+} from '../utils/coverageDisplay';
 import {
   DEFAULT_WORKFLOW_CONFIG,
   resolveClaimWorkflowSummaryStatus,
 } from '../utils/workflowEngine';
 import { getWorkflowStatusTone } from './ClaimWorkflowTab';
 import { BoletoStatusBadge, SlaStatusText } from './StatusText';
+import {
+  computePendencyProgress,
+  getNormalizedPendenciesTracker,
+  getPendencyStatusMeta,
+} from '../utils/pendenciesTracker';
 
 interface DashboardViewProps {
   claims: ClaimRecord[];
+  policyTypes?: PolicyTypeDefinition[];
   workflowConfig?: WorkflowAutomationConfig;
   agendaUrgentCount?: number;
   onSelectClaim: (claim: ClaimRecord) => void;
@@ -41,6 +60,7 @@ interface DashboardViewProps {
 
 export function DashboardView({
   claims,
+  policyTypes,
   workflowConfig = DEFAULT_WORKFLOW_CONFIG,
   agendaUrgentCount = 0,
   onSelectClaim,
@@ -50,11 +70,13 @@ export function DashboardView({
   onOpenAgenda,
   onPurgeTestClaims,
 }: DashboardViewProps) {
+  const policyTypeOptions = useMemo(() => getAllPolicyTypeNames(policyTypes), [policyTypes]);
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'Todos' | PolicyType>('Todos');
   const [insurerFilter, setInsurerFilter] = useState<string>('Todas');
   const [onlyPreliminary, setOnlyPreliminary] = useState(false);
+  const [onlyPendencies, setOnlyPendencies] = useState(false);
   const [draggedClaimId, setDraggedClaimId] = useState<string | null>(null);
   const [dragOverStage, setDragOverStage] = useState<ClaimStage | null>(null);
 
@@ -78,6 +100,15 @@ export function DashboardView({
     [claims]
   );
 
+  const pendenciesCount = useMemo(
+    () =>
+      claims.filter((c) => {
+        const tracker = getNormalizedPendenciesTracker(c);
+        return tracker.status === 'aberta' || tracker.status === 'parcial';
+      }).length,
+    [claims]
+  );
+
   const filteredClaims = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return claims.filter((c) => {
@@ -92,6 +123,12 @@ export function DashboardView({
       ) {
         return false;
       }
+      if (onlyPendencies) {
+        const tracker = getNormalizedPendenciesTracker(c);
+        if (tracker.status !== 'aberta' && tracker.status !== 'parcial') {
+          return false;
+        }
+      }
       if (!q) return true;
       const linkedMatch = (c.linkedWhatsappContacts ?? []).some(
         (lc) => lc.alias.toLowerCase().includes(q) || lc.phone.toLowerCase().includes(q)
@@ -100,6 +137,11 @@ export function DashboardView({
         (c.thirdPartyInfo?.name ?? '').toLowerCase().includes(q) ||
         (c.thirdPartyInfo?.phone ?? '').toLowerCase().includes(q) ||
         (c.thirdPartyInfo?.vehiclePlate ?? '').toLowerCase().includes(q);
+      const tracker = getNormalizedPendenciesTracker(c);
+      const pendencyMatch =
+        tracker.summaryText.toLowerCase().includes(q) ||
+        tracker.items.some((item) => item.label.toLowerCase().includes(q)) ||
+        (c.followUpChat ?? []).some((entry) => entry.message.toLowerCase().includes(q));
       return (
         c.clientName.toLowerCase().includes(q) ||
         c.clientPhone.toLowerCase().includes(q) ||
@@ -108,16 +150,20 @@ export function DashboardView({
         (c.whatsappContactRelation ?? '').toLowerCase().includes(q) ||
         (c.preliminaryStatus ?? '').toLowerCase().includes(q) ||
         (c.occurrenceType ?? '').toLowerCase().includes(q) ||
+        c.coverage.toLowerCase().includes(q) ||
+        (c.coverageDisplay ?? '').toLowerCase().includes(q) ||
+        (c.coverageSubEvents ?? []).some((ev) => ev.toLowerCase().includes(q)) ||
         c.protocol.toLowerCase().includes(q) ||
         (c.insurerClaimNumber ?? '').toLowerCase().includes(q) ||
         c.policyNumber.toLowerCase().includes(q) ||
         (c.vehiclePlate ?? '').toLowerCase().includes(q) ||
         c.insurer.toLowerCase().includes(q) ||
         linkedMatch ||
-        thirdPartyMatch
+        thirdPartyMatch ||
+        pendencyMatch
       );
     });
-  }, [claims, searchQuery, typeFilter, insurerFilter, onlyPreliminary]);
+  }, [claims, searchQuery, typeFilter, insurerFilter, onlyPreliminary, onlyPendencies]);
 
   const summary = useMemo(() => {
     let active = 0;
@@ -221,7 +267,7 @@ export function DashboardView({
             className="px-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-md text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-600"
           >
             <option value="Todos">Todos os ramos</option>
-            {POLICY_TYPES.map((t) => (
+            {policyTypeOptions.map((t) => (
               <option key={t} value={t}>
                 {t}
               </option>
@@ -251,6 +297,18 @@ export function DashboardView({
             }`}
           >
             Preliminares ({preliminaryCount})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOnlyPendencies((v) => !v)}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+              onlyPendencies
+                ? 'bg-amber-600 text-white border-amber-600'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Pendências ({pendenciesCount})
           </button>
 
           {onOpenFlowIntake && (
@@ -411,9 +469,25 @@ export function DashboardView({
                               ? ' · Terceiro'
                               : ''}
                           </p>
-                          <p className="text-xs text-slate-700 font-medium mt-0.5 truncate">
-                            {claim.occurrenceType || claim.coverage}
-                          </p>
+                          {(() => {
+                            const displayCov = getClaimDisplayCoverage(claim);
+                            const narrowed = hasNarrowedCoverageDisplay(claim);
+                            const cardCoverageText = narrowed
+                              ? displayCov
+                              : claim.occurrenceType || displayCov;
+                            return (
+                              <p
+                                className="text-xs text-slate-700 font-medium mt-0.5 truncate"
+                                title={
+                                  narrowed
+                                    ? `${cardCoverageText} · Cobertura da apólice: ${claim.coverage}`
+                                    : cardCoverageText
+                                }
+                              >
+                                {cardCoverageText}
+                              </p>
+                            );
+                          })()}
                           {claim.preliminaryStatus &&
                             claim.preliminaryStatus !== 'Sinistro aberto na seguradora' && (
                               <p className="text-[11px] font-medium text-amber-800 mt-0.5 truncate">
@@ -438,6 +512,62 @@ export function DashboardView({
                               ) : null}
                             </p>
                           )}
+
+                          {(() => {
+                            const tracker = getNormalizedPendenciesTracker(claim);
+                            const progress = computePendencyProgress(tracker);
+                            const statusMeta = getPendencyStatusMeta(tracker.status);
+                            const chatCount = claim.followUpChat?.length ?? 0;
+                            const lastChatMsg =
+                              chatCount > 0 ? claim.followUpChat![chatCount - 1].message : '';
+                            const previewText = tracker.summaryText.trim() || lastChatMsg;
+                            const showIndicator =
+                              tracker.status !== 'sem_pendencias' ||
+                              progress.total > 0 ||
+                              progress.hasText ||
+                              chatCount > 0;
+                            if (!showIndicator) return null;
+
+                            return (
+                              <div className="mt-2 pt-2 border-t border-slate-100 space-y-0.5">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span
+                                    className={`inline-flex items-center gap-1 font-semibold truncate ${statusMeta.textClass}`}
+                                  >
+                                    {tracker.status === 'completo' ? (
+                                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                    ) : tracker.status === 'parcial' ? (
+                                      <Clock className="w-3 h-3 shrink-0" />
+                                    ) : tracker.status === 'aberta' ? (
+                                      <AlertCircle className="w-3 h-3 shrink-0" />
+                                    ) : (
+                                      <MessageSquare className="w-3 h-3 shrink-0 text-slate-400" />
+                                    )}
+                                    <span className="truncate">
+                                      {tracker.status === 'sem_pendencias'
+                                        ? 'Acompanhamento'
+                                        : statusMeta.label}
+                                    </span>
+                                  </span>
+                                  <span className="font-mono tabular-nums text-slate-500 shrink-0">
+                                    {progress.total > 0
+                                      ? `${progress.done}/${progress.total} OK`
+                                      : chatCount > 0
+                                        ? `${chatCount} msg`
+                                        : ''}
+                                  </span>
+                                </div>
+                                {previewText && (
+                                  <p
+                                    className="text-[11px] text-slate-500 truncate"
+                                    title={previewText}
+                                  >
+                                    {previewText}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           <div className="mt-2.5 pt-2.5 border-t border-slate-100 space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
@@ -547,7 +677,22 @@ export function DashboardView({
                             </span>
                           ) : null}
                         </div>
-                        <div className="text-xs text-slate-500">{claim.coverage}</div>
+                        {(() => {
+                          const displayCov = getClaimDisplayCoverage(claim);
+                          const narrowed = hasNarrowedCoverageDisplay(claim);
+                          return (
+                            <div
+                              className="text-xs text-slate-600"
+                              title={
+                                narrowed
+                                  ? `${displayCov} · Cobertura da apólice: ${claim.coverage}`
+                                  : displayCov
+                              }
+                            >
+                              {displayCov}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-2.5 px-4 text-xs font-medium text-slate-800 whitespace-nowrap">
                         <div>{claim.stage}</div>
@@ -557,6 +702,25 @@ export function DashboardView({
                               Flow: {claim.preliminaryStatus}
                             </div>
                           )}
+                        {(() => {
+                          const tracker = getNormalizedPendenciesTracker(claim);
+                          const progress = computePendencyProgress(tracker);
+                          if (tracker.status === 'sem_pendencias' && progress.total === 0) {
+                            return null;
+                          }
+                          const meta = getPendencyStatusMeta(tracker.status);
+                          return (
+                            <div className={`text-[11px] font-semibold ${meta.textClass}`}>
+                              {meta.label}
+                              {progress.total > 0 ? (
+                                <span className="font-mono tabular-nums font-normal text-slate-500">
+                                  {' '}
+                                  · {progress.done}/{progress.total} OK
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
                         {claim.workflow?.activated && (
                           <div
                             className={`text-[11px] font-semibold ${getWorkflowStatusTone(

@@ -1,5 +1,6 @@
 import { CLAIM_STAGES, type ClaimRecord, type ClaimStage, type PolicyType } from '../types/claims';
 import { computeSlaStatus } from './storage';
+import { getClaimDisplayCoverage } from './coverageDisplay';
 
 export interface SyncedClaimNote {
   timestamp: string;
@@ -104,11 +105,22 @@ export function buildActiveClaimSummaries(claims: ClaimRecord[]): SyncedActiveCl
   return claims.filter(isClaimActive).map((claim) => {
     const sla = computeSlaStatus(claim);
     const shortInsurer = shortenInsurerName(claim.insurer);
-    const checklistTotal = claim.checklist.length;
-    const checklistDone = claim.checklist.filter((item) => item.received).length;
-    const pendingDocs = claim.checklist
-      .filter((item) => !item.received)
+    const trackerItems = Array.isArray(claim.pendenciesTracker?.items)
+      ? claim.pendenciesTracker!.items
+      : [];
+    const openTrackerDocs = trackerItems
+      .filter((item) => !item.done)
       .map((item) => item.label);
+    const checklistTotal = claim.checklist.length + trackerItems.length;
+    const checklistDone =
+      claim.checklist.filter((item) => item.received).length +
+      trackerItems.filter((item) => item.done).length;
+    const pendingDocs = Array.from(
+      new Set([
+        ...claim.checklist.filter((item) => !item.received).map((item) => item.label),
+        ...openTrackerDocs,
+      ])
+    );
 
     const recentNotes: SyncedClaimNote[] = [...claim.history]
       .reverse()
@@ -136,6 +148,14 @@ export function buildActiveClaimSummaries(claims: ClaimRecord[]): SyncedActiveCl
       const tp = normalizePhoneDigits(claim.thirdPartyInfo.phone);
       if (tp.length >= 8) extraPhoneSet.add(tp);
     }
+    if (Array.isArray(claim.thirdParties)) {
+      for (const tpItem of claim.thirdParties) {
+        if (tpItem?.phone) {
+          const d = normalizePhoneDigits(tpItem.phone);
+          if (d.length >= 8) extraPhoneSet.add(d);
+        }
+      }
+    }
 
     return {
       id: claim.id,
@@ -155,7 +175,7 @@ export function buildActiveClaimSummaries(claims: ClaimRecord[]): SyncedActiveCl
       shortInsurer,
       policyType: claim.policyType,
       badgeLabel: `${shortInsurer} - ${claim.policyType}`,
-      coverage: claim.coverage,
+      coverage: getClaimDisplayCoverage(claim),
       stage: claim.stage,
       slaDays: claim.slaDays,
       emailSentAt: claim.emailSentAt,
@@ -282,8 +302,19 @@ export function applyExtensionEventsToClaims(
       lastSummary = `${current.protocol} movido para "${evt.stage}" pelo WhatsApp.`;
     } else if (evt.type === 'add_note' && evt.note && evt.note.trim()) {
       const cleanNote = evt.note.trim();
+      const existingChat = Array.isArray(current.followUpChat) ? current.followUpChat : [];
       updated[idx] = {
         ...current,
+        followUpChat: [
+          ...existingChat,
+          {
+            id: `chat-${historyEntryId}`,
+            timestamp,
+            tag: 'acompanhamento',
+            message: cleanNote,
+            actor,
+          },
+        ],
         history: [
           ...current.history,
           {

@@ -4,6 +4,7 @@ import type { User } from 'firebase/auth';
 import type {
   ActiveTab,
   AutoBackupConfig,
+  AutoDeclarationProfile,
   AutoInvolvement,
   BackupImportMode,
   BackupSnapshotMeta,
@@ -14,10 +15,12 @@ import type {
   ClaimStage,
   ClientRecord,
   EmailProvider,
+  EmlPatternConfig,
   FlowQuestionsConfig,
   InsurerRule,
   LinkedWhatsAppContact,
   PdfFormTemplate,
+  PolicyTypeDefinition,
   RepairShop,
   SinistroFlowBackupFile,
   ThirdPartyInfo,
@@ -26,27 +29,43 @@ import type {
 } from './types/claims';
 import {
   isSeedTestClaim,
+  loadAutoDeclarationProfiles,
   loadClaims,
   loadClaimsUpdatedAt,
   loadClients,
+  loadClientsUpdatedAt,
   loadDeletedClaimIds,
+  loadDeletedClientIds,
+  loadEmlPatternConfig,
   loadFlowQuestionsConfig,
   loadPdfTemplates,
+  loadPolicyTypes,
   loadRepairShops,
   loadRules,
   loadWorkflowConfig,
   resetAllStorage,
+  saveAutoDeclarationProfiles,
   saveClaims,
   saveClaimsUpdatedAt,
   saveClients,
+  saveClientsUpdatedAt,
   saveDeletedClaimIds,
+  saveDeletedClientIds,
+  saveEmlPatternConfig,
   saveFlowQuestionsConfig,
   savePdfTemplates,
+  savePolicyTypes,
   saveRepairShops,
   saveRules,
   saveWorkflowConfig,
   STORAGE_KEYS,
 } from './utils/storage';
+import {
+  findClientByCpfCnpj,
+  findExactClientByName,
+  mergeClientWithIncoming,
+  type MergeClientOptions,
+} from './utils/clientRegistry';
 import {
   initGoogleWorkspaceAuth,
   loadWorkspaceStateFromDrive,
@@ -64,6 +83,7 @@ import { getEmailProviderLabel } from './services/emailHelpers';
 import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
 import { AgendaView } from './components/AgendaView';
+import { ReportsView } from './components/ReportsView';
 import { EmailCenterView } from './components/EmailCenterView';
 import { OpenClaimModal, type OpenClaimPrefill } from './components/OpenClaimModal';
 import { FlowIntakeModal } from './components/FlowIntakeModal';
@@ -73,6 +93,7 @@ import { PdfReaderView } from './components/PdfReaderView';
 import { ExtensionBlueprintView } from './components/ExtensionBlueprintView';
 import { BackupManagerView } from './components/BackupManagerView';
 import { ArchiverView } from './components/ArchiverView';
+import { CrisisOpeningsView } from './components/CrisisOpeningsView';
 import { mapRelationToRole, phonesMatch } from './utils/flowIntakeEngine';
 import {
   cancelFutureAlertsOnFinalize,
@@ -102,7 +123,9 @@ import {
 
 const TAB_TITLES: Record<ActiveTab, string> = {
   dashboard: 'Painel Operacional',
+  'crisis-openings': 'Aberturas · Momento de Crise',
   agenda: 'Agenda & Prazos (Automação de Etapas)',
+  reports: 'Relatórios Gerenciais',
   emails: 'Central de E-mails (Gmail, Outlook 365 & 2019)',
   archiver: 'Arquivador Automático WhatsApp (Local Windows)',
   'pdf-reader': 'Leitor de Apólice & Boleto',
@@ -118,7 +141,9 @@ export default function App() {
   const [claims, setClaims] = useState<ClaimRecord[]>(() => loadClaims());
   const [deletedClaimIds, setDeletedClaimIds] = useState<string[]>(() => loadDeletedClaimIds());
   const [rules, setRules] = useState<InsurerRule[]>(() => loadRules());
+  const [policyTypes, setPolicyTypes] = useState<PolicyTypeDefinition[]>(() => loadPolicyTypes());
   const [clients, setClients] = useState<ClientRecord[]>(() => loadClients());
+  const [deletedClientIds, setDeletedClientIds] = useState<string[]>(() => loadDeletedClientIds());
   const [repairShops, setRepairShops] = useState<RepairShop[]>(() => loadRepairShops());
   const [templates, setTemplates] = useState<PdfFormTemplate[]>(() => loadPdfTemplates());
   const [flowQuestionsConfig, setFlowQuestionsConfig] = useState<FlowQuestionsConfig>(() =>
@@ -126,6 +151,10 @@ export default function App() {
   );
   const [workflowConfig, setWorkflowConfig] = useState<WorkflowAutomationConfig>(() =>
     loadWorkflowConfig()
+  );
+  const [emlConfig, setEmlConfig] = useState<EmlPatternConfig>(() => loadEmlPatternConfig());
+  const [autoDeclarationProfiles, setAutoDeclarationProfiles] = useState<AutoDeclarationProfile[]>(
+    () => loadAutoDeclarationProfiles()
   );
 
   const [workspaceUser, setWorkspaceUser] = useState<User | null>(null);
@@ -159,13 +188,27 @@ export default function App() {
     () => ({
       claims,
       rules,
+      policyTypes,
       clients,
       shops: repairShops,
       templates,
       flowQuestionsConfig,
       workflowConfig,
+      emlConfig,
+      autoDeclarationProfiles,
     }),
-    [claims, rules, clients, repairShops, templates, flowQuestionsConfig, workflowConfig]
+    [
+      claims,
+      rules,
+      policyTypes,
+      clients,
+      repairShops,
+      templates,
+      flowQuestionsConfig,
+      workflowConfig,
+      emlConfig,
+      autoDeclarationProfiles,
+    ]
   );
 
   const agendaSnapshot = useMemo(
@@ -185,6 +228,12 @@ export default function App() {
   const deletedClaimIdsRef = useRef<string[]>(deletedClaimIds);
   deletedClaimIdsRef.current = deletedClaimIds;
   const skipNextClaimsPersistRef = useRef(false);
+  const clientsRef = useRef<ClientRecord[]>(clients);
+  clientsRef.current = clients;
+  const hasHydratedServerClientsRef = useRef(false);
+  const deletedClientIdsRef = useRef<string[]>(deletedClientIds);
+  deletedClientIdsRef.current = deletedClientIds;
+  const skipNextClientsPersistRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -249,6 +298,7 @@ export default function App() {
           void saveWorkspaceStateToDrive(workspaceTokenRef.current, {
             claims: snapBundle.claims,
             rules: snapBundle.rules,
+            policyTypes: snapBundle.policyTypes,
             clients: snapBundle.clients,
             shops: snapBundle.shops,
             templates: snapBundle.templates.filter((t) => !t.isBuiltIn),
@@ -381,8 +431,33 @@ export default function App() {
         }),
       }).catch(() => {});
 
+      const restoredClientIds = new Set(nextData.clients.map((c) => c.id));
+      const nextDeletedClients =
+        mode === 'replace'
+          ? []
+          : deletedClientIdsRef.current.filter((id) => !restoredClientIds.has(id));
+      deletedClientIdsRef.current = nextDeletedClients;
+      setDeletedClientIds(nextDeletedClients);
+      saveDeletedClientIds(nextDeletedClients);
+      saveClientsUpdatedAt(nowIso);
+      void fetch('/api/state/clients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clients: nextData.clients,
+          deletedIds: nextDeletedClients,
+          updatedAt: nowIso,
+          resetDeleted: mode === 'replace',
+        }),
+      }).catch(() => {});
+
       setClaims(nextData.claims);
       setRules(nextData.rules);
+      if (nextData.policyTypes) {
+        setPolicyTypes(nextData.policyTypes);
+        savePolicyTypes(nextData.policyTypes);
+      }
+      clientsRef.current = nextData.clients;
       setClients(nextData.clients);
       setRepairShops(nextData.shops);
       setTemplates(nextData.templates);
@@ -393,6 +468,14 @@ export default function App() {
       if (nextData.workflowConfig) {
         setWorkflowConfig(nextData.workflowConfig);
         saveWorkflowConfig(nextData.workflowConfig);
+      }
+      if (nextData.emlConfig) {
+        setEmlConfig(nextData.emlConfig);
+        saveEmlPatternConfig(nextData.emlConfig);
+      }
+      if (nextData.autoDeclarationProfiles) {
+        setAutoDeclarationProfiles(nextData.autoDeclarationProfiles);
+        saveAutoDeclarationProfiles(nextData.autoDeclarationProfiles);
       }
 
       const nextHash = computeDataFingerprint(nextData);
@@ -556,8 +639,135 @@ export default function App() {
       }),
     }).catch(() => {});
   }, [claims, deletedClaimIds]);
+
+  // Hydrate clients from server store on startup so auto-registered clients stay consistent across operators/tabs
+  useEffect(() => {
+    let cancelled = false;
+    const hydrateClientsFromServer = async () => {
+      try {
+        const resp = await fetch('/api/state/clients');
+        if (!resp.ok || cancelled) {
+          hasHydratedServerClientsRef.current = true;
+          return;
+        }
+        const server = (await resp.json()) as {
+          initialized?: boolean;
+          clients?: ClientRecord[];
+          deletedIds?: string[];
+          updatedAt?: string;
+        };
+        if (cancelled) return;
+
+        const localDeleted = loadDeletedClientIds();
+        const serverDeleted = Array.isArray(server.deletedIds) ? server.deletedIds : [];
+        const mergedDeleted = Array.from(new Set([...localDeleted, ...serverDeleted]));
+        const deletedSet = new Set(mergedDeleted);
+
+        const localClients = loadClients().filter((c) => c && !deletedSet.has(c.id));
+        const serverClients = Array.isArray(server.clients)
+          ? server.clients.filter((c) => c && !deletedSet.has(c.id))
+          : [];
+        const localUpdatedAt = loadClientsUpdatedAt();
+        const serverUpdatedAt = typeof server.updatedAt === 'string' ? server.updatedAt : '';
+
+        let canonicalClients = localClients;
+        if (server.initialized) {
+          const localMs = localUpdatedAt ? Date.parse(localUpdatedAt) : 0;
+          const serverMs = serverUpdatedAt ? Date.parse(serverUpdatedAt) : 0;
+          if (!localMs || serverMs >= localMs) {
+            canonicalClients = serverClients;
+          }
+        }
+
+        const effectiveUpdatedAt =
+          serverUpdatedAt && (!localUpdatedAt || serverUpdatedAt >= localUpdatedAt)
+            ? serverUpdatedAt
+            : localUpdatedAt || new Date().toISOString();
+
+        deletedClientIdsRef.current = mergedDeleted;
+        clientsRef.current = canonicalClients;
+        saveDeletedClientIds(mergedDeleted);
+        saveClients(canonicalClients);
+        saveClientsUpdatedAt(effectiveUpdatedAt);
+
+        skipNextClientsPersistRef.current = true;
+        setDeletedClientIds(mergedDeleted);
+        setClients(canonicalClients);
+        hasHydratedServerClientsRef.current = true;
+
+        if (
+          !server.initialized ||
+          canonicalClients !== serverClients ||
+          mergedDeleted.length !== serverDeleted.length
+        ) {
+          void fetch('/api/state/clients', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clients: canonicalClients,
+              deletedIds: mergedDeleted,
+              updatedAt: effectiveUpdatedAt,
+            }),
+          }).catch(() => {});
+        }
+      } catch {
+        hasHydratedServerClientsRef.current = true;
+      }
+    };
+
+    void hydrateClientsFromServer();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Cross-tab sync for clients
+  useEffect(() => {
+    const handleClientsStorageChange = (event: StorageEvent) => {
+      if (
+        event.key === STORAGE_KEYS.CLIENTS ||
+        event.key === STORAGE_KEYS.DELETED_CLIENT_IDS
+      ) {
+        const freshDeleted = loadDeletedClientIds();
+        const freshClients = loadClients();
+        deletedClientIdsRef.current = freshDeleted;
+        clientsRef.current = freshClients;
+        skipNextClientsPersistRef.current = true;
+        setDeletedClientIds(freshDeleted);
+        setClients(freshClients);
+      }
+    };
+    window.addEventListener('storage', handleClientsStorageChange);
+    return () => window.removeEventListener('storage', handleClientsStorageChange);
+  }, []);
+
+  // Persist clients to localStorage and server state
+  useEffect(() => {
+    if (!hasHydratedServerClientsRef.current) return;
+    if (skipNextClientsPersistRef.current) {
+      skipNextClientsPersistRef.current = false;
+      return;
+    }
+    const deletedSet = new Set(deletedClientIdsRef.current);
+    const cleanClients =
+      deletedSet.size > 0 ? clients.filter((c) => !deletedSet.has(c.id)) : clients;
+    const nowIso = new Date().toISOString();
+
+    saveClients(cleanClients);
+    saveClientsUpdatedAt(nowIso);
+    void fetch('/api/state/clients', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clients: cleanClients,
+        deletedIds: deletedClientIdsRef.current,
+        updatedAt: nowIso,
+      }),
+    }).catch(() => {});
+  }, [clients, deletedClientIds]);
+
   useEffect(() => saveRules(rules), [rules]);
-  useEffect(() => saveClients(clients), [clients]);
+  useEffect(() => savePolicyTypes(policyTypes), [policyTypes]);
   useEffect(() => saveRepairShops(repairShops), [repairShops]);
   useEffect(() => savePdfTemplates(templates), [templates]);
 
@@ -865,9 +1075,11 @@ export default function App() {
         await saveWorkspaceStateToDrive(token, {
           claims,
           rules,
+          policyTypes,
           clients,
           shops: repairShops,
           templates: templates.filter((t) => !t.isBuiltIn),
+          autoDeclarationProfiles,
           updatedAt: new Date().toISOString(),
         });
         showToast('Backup completo salvo em Sinistros / _Sistema_SinistroFlow no Google Drive.');
@@ -896,11 +1108,19 @@ export default function App() {
             setClaims(bundle.claims);
           }
           if (Array.isArray(bundle.rules)) setRules(bundle.rules);
+          if (Array.isArray(bundle.policyTypes)) {
+            setPolicyTypes(bundle.policyTypes);
+            savePolicyTypes(bundle.policyTypes);
+          }
           if (Array.isArray(bundle.clients)) setClients(bundle.clients);
           if (Array.isArray(bundle.shops)) setRepairShops(bundle.shops);
           if (Array.isArray(bundle.templates)) {
             const customOnly = bundle.templates.filter((t) => !t.isBuiltIn);
             setTemplates([...BUILT_IN_PDF_TEMPLATES, ...customOnly]);
+          }
+          if (Array.isArray(bundle.autoDeclarationProfiles)) {
+            setAutoDeclarationProfiles(bundle.autoDeclarationProfiles);
+            saveAutoDeclarationProfiles(bundle.autoDeclarationProfiles);
           }
           showToast('Dados da corretora carregados com sucesso do Google Drive.');
         }
@@ -921,6 +1141,16 @@ export default function App() {
   const handleSaveWorkflowConfig = (next: WorkflowAutomationConfig) => {
     setWorkflowConfig(next);
     saveWorkflowConfig(next);
+  };
+
+  const handleSaveEmlConfig = (next: EmlPatternConfig) => {
+    setEmlConfig(next);
+    saveEmlPatternConfig(next);
+  };
+
+  const handleSaveAutoDeclarationProfiles = (next: AutoDeclarationProfile[]) => {
+    setAutoDeclarationProfiles(next);
+    saveAutoDeclarationProfiles(next);
   };
 
   const handleOpenClaimDrawer = (claimId: string, tab: 'overview' | 'workflow' = 'overview') => {
@@ -959,18 +1189,113 @@ export default function App() {
     });
   };
 
+  const syncPolicyDocumentToClients = (claim: ClaimRecord) => {
+    const doc = claim.policyDocument;
+    if (!doc?.fileId) return;
+    const normPolicyNum = (claim.policyNumber || '').trim().toLowerCase();
+    const hasSpecificNumber =
+      Boolean(normPolicyNum) &&
+      normPolicyNum !== 'a confirmar' &&
+      normPolicyNum !== 'a complementar';
+    const normInsurer = (claim.insurer || '').trim().toLowerCase();
+
+    setClients((prev) => {
+      let changed = false;
+      const next = prev.map((client) => {
+        let clientChanged = false;
+        const nextPolicies = client.policies.map((pol) => {
+          const matchesId = Boolean(claim.policyId) && pol.id === claim.policyId;
+          const matchesNumber =
+            hasSpecificNumber &&
+            pol.policyNumber.trim().toLowerCase() === normPolicyNum &&
+            (!normInsurer || pol.insurer.trim().toLowerCase() === normInsurer);
+          if (!matchesId && !matchesNumber) return pol;
+          if (pol.policyDocument?.fileId === doc.fileId && pol.policyDocument?.savedAt === doc.savedAt) {
+            return pol;
+          }
+          clientChanged = true;
+          return { ...pol, policyDocument: doc };
+        });
+        if (!clientChanged) return client;
+        changed = true;
+        return { ...client, policies: nextPolicies };
+      });
+      return changed ? next : prev;
+    });
+  };
+
+  const handleUpsertClient = useCallback(
+    (
+      incoming: ClientRecord,
+      options?: MergeClientOptions & { forceNew?: boolean }
+    ): ClientRecord => {
+      const current = clientsRef.current;
+      const existing =
+        current.find((c) => c.id === incoming.id) ??
+        (!options?.forceNew
+          ? findClientByCpfCnpj(incoming.documentId, current) ??
+            findExactClientByName(incoming.name, current)
+          : undefined);
+
+      const canonical = existing
+        ? mergeClientWithIncoming(existing, incoming, options)
+        : incoming;
+
+      const nextList = existing
+        ? current.map((c) => (c.id === existing.id ? canonical : c))
+        : [canonical, ...current];
+
+      if (deletedClientIdsRef.current.includes(canonical.id)) {
+        const nextDeleted = deletedClientIdsRef.current.filter((id) => id !== canonical.id);
+        deletedClientIdsRef.current = nextDeleted;
+        saveDeletedClientIds(nextDeleted);
+        setDeletedClientIds(nextDeleted);
+      }
+
+      clientsRef.current = nextList;
+      saveClients(nextList);
+      setClients(nextList);
+      return canonical;
+    },
+    []
+  );
+
+  const handleDeleteClient = useCallback((clientId: string) => {
+    const nextDeleted = Array.from(new Set([...deletedClientIdsRef.current, clientId]));
+    deletedClientIdsRef.current = nextDeleted;
+    saveDeletedClientIds(nextDeleted);
+    setDeletedClientIds(nextDeleted);
+    const nextClients = clientsRef.current.filter((c) => c.id !== clientId);
+    clientsRef.current = nextClients;
+    setClients(nextClients);
+    showToast('Cliente removido do cadastro.');
+  }, [showToast]);
+
+  const handleSyncRemoteClient = useCallback((incoming: ClientRecord) => {
+    if (!incoming?.id || deletedClientIdsRef.current.includes(incoming.id)) return;
+    skipNextClientsPersistRef.current = true;
+    setClients((prev) => {
+      const existing = prev.find((c) => c.id === incoming.id);
+      const next = existing
+        ? prev.map((c) =>
+            c.id === incoming.id ? mergeClientWithIncoming(c, incoming) : c
+          )
+        : [incoming, ...prev];
+      clientsRef.current = next;
+      saveClients(next);
+      return next;
+    });
+  }, []);
+
   const handleSavePreliminaryClaim = (
     claim: ClaimRecord,
     newClient?: ClientRecord,
     options?: { autoSave?: boolean; keepModalOpen?: boolean }
   ) => {
     if (newClient) {
-      setClients((prev) =>
-        prev.some((c) => c.id === newClient.id)
-          ? prev.map((c) => (c.id === newClient.id ? newClient : c))
-          : [newClient, ...prev]
-      );
+      handleUpsertClient(newClient);
     }
+    syncPolicyDocumentToClients(claim);
     setClaims((prev) =>
       prev.some((c) => c.id === claim.id)
         ? prev.map((c) => (c.id === claim.id ? claim : c))
@@ -1039,6 +1364,41 @@ export default function App() {
             }
           : c.thirdPartyInfo;
 
+        const mergedThirdParties: ThirdPartyInfo[] | undefined = payload.thirdPartyPatch
+          ? (() => {
+              const existingList =
+                Array.isArray(c.thirdParties) && c.thirdParties.length > 0
+                  ? [...c.thirdParties]
+                  : c.thirdPartyInfo
+                  ? [{ ...c.thirdPartyInfo, id: c.thirdPartyInfo.id || 'tp-1' }]
+                  : [];
+              const patchPlate = payload.thirdPartyPatch.vehiclePlate?.trim().toUpperCase();
+              const existingFirstPlate = existingList[0]?.vehiclePlate?.trim().toUpperCase();
+              if (
+                existingList.length > 0 &&
+                patchPlate &&
+                existingFirstPlate &&
+                patchPlate !== existingFirstPlate &&
+                !existingList.some((tp) => tp.vehiclePlate?.trim().toUpperCase() === patchPlate)
+              ) {
+                return [
+                  ...existingList,
+                  { ...payload.thirdPartyPatch, id: `tp-${Date.now()}` },
+                ];
+              }
+              if (existingList.length > 0) {
+                existingList[0] = {
+                  ...existingList[0],
+                  ...Object.fromEntries(
+                    Object.entries(payload.thirdPartyPatch).filter(([, v]) => Boolean(v))
+                  ),
+                };
+                return existingList;
+              }
+              return mergedThirdParty ? [{ ...mergedThirdParty, id: 'tp-1' }] : undefined;
+            })()
+          : c.thirdParties;
+
         const mergedDescription =
           payload.summaryToAppend &&
           !(c.occurrenceDescription ?? '').includes(payload.summaryToAppend)
@@ -1051,7 +1411,8 @@ export default function App() {
           ...c,
           linkedWhatsappContacts: existingContacts,
           autoInvolvement: payload.autoInvolvement ?? c.autoInvolvement,
-          thirdPartyInfo: mergedThirdParty,
+          thirdPartyInfo: mergedThirdParties?.[0] ?? mergedThirdParty,
+          thirdParties: mergedThirdParties,
           occurrenceDescription: mergedDescription,
           history: [
             ...c.history,
@@ -1084,6 +1445,7 @@ export default function App() {
   };
 
   const handleSaveClaim = (claim: ClaimRecord, isUpdate?: boolean) => {
+    syncPolicyDocumentToClients(claim);
     if (isUpdate) {
       setClaims((prev) => prev.map((c) => (c.id === claim.id ? claim : c)));
       showToast(
@@ -1103,6 +1465,7 @@ export default function App() {
   };
 
   const handleUpdateClaim = (updated: ClaimRecord) => {
+    syncPolicyDocumentToClients(updated);
     setClaims((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
   };
 
@@ -1159,6 +1522,8 @@ export default function App() {
     const fresh = resetAllStorage();
     deletedClaimIdsRef.current = [];
     setDeletedClaimIds([]);
+    deletedClientIdsRef.current = [];
+    setDeletedClientIds([]);
     const nowIso = new Date().toISOString();
     void fetch('/api/state/claims', {
       method: 'POST',
@@ -1170,11 +1535,24 @@ export default function App() {
         resetDeleted: true,
       }),
     }).catch(() => {});
+    void fetch('/api/state/clients', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clients: fresh.clients,
+        deletedIds: [],
+        updatedAt: nowIso,
+        resetDeleted: true,
+      }),
+    }).catch(() => {});
     setClaims(fresh.claims);
     setRules(fresh.rules);
+    setPolicyTypes(fresh.policyTypes);
+    clientsRef.current = fresh.clients;
     setClients(fresh.clients);
     setRepairShops(fresh.shops);
     setTemplates(fresh.templates);
+    setAutoDeclarationProfiles(fresh.autoDeclarationProfiles);
     showToast('Dados iniciais de exemplo restaurados.');
   };
 
@@ -1235,6 +1613,7 @@ export default function App() {
           {activeTab === 'dashboard' && (
             <DashboardView
               claims={claims}
+              policyTypes={policyTypes}
               workflowConfig={workflowConfig}
               agendaUrgentCount={agendaSnapshot.urgentCount}
               onSelectClaim={(claim) => handleOpenClaimDrawer(claim.id, 'overview')}
@@ -1246,10 +1625,47 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'crisis-openings' && (
+            <CrisisOpeningsView
+              claims={claims}
+              clients={clients}
+              rules={rules}
+              policyTypes={policyTypes}
+              workflowConfig={workflowConfig}
+              workspaceUserEmail={workspaceUser?.email ?? null}
+              onCreateClaim={(claim) => {
+                syncPolicyDocumentToClients(claim);
+                setClaims((prev) =>
+                  prev.some((c) => c.id === claim.id)
+                    ? prev.map((c) => (c.id === claim.id ? claim : c))
+                    : [claim, ...prev]
+                );
+              }}
+              onUpdateClaim={handleUpdateClaim}
+              onSyncRemoteClaim={(claim) => {
+                skipNextClaimsPersistRef.current = true;
+                setClaims((prev) => {
+                  const next = prev.some((c) => c.id === claim.id)
+                    ? prev.map((c) => (c.id === claim.id ? claim : c))
+                    : [claim, ...prev];
+                  saveClaims(next);
+                  return next;
+                });
+              }}
+              onUpsertClient={handleUpsertClient}
+              onSyncRemoteClient={handleSyncRemoteClient}
+              onSelectClaim={(claim, tab = 'overview') => handleOpenClaimDrawer(claim.id, tab)}
+              onOpenDashboard={() => setActiveTab('dashboard')}
+              onOpenAgenda={() => setActiveTab('agenda')}
+              onNotify={showToast}
+            />
+          )}
+
           {activeTab === 'agenda' && (
             <AgendaView
               claims={claims}
               config={workflowConfig}
+              policyTypes={policyTypes}
               onUpdateClaim={handleUpdateClaim}
               onSelectClaim={(claim, tab = 'workflow') => handleOpenClaimDrawer(claim.id, tab)}
               onOpenWorkflowSettings={() => {
@@ -1259,6 +1675,17 @@ export default function App() {
                 }));
                 setActiveTab('admin');
               }}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeTab === 'reports' && (
+            <ReportsView
+              claims={claims}
+              policyTypes={policyTypes}
+              workflowConfig={workflowConfig}
+              repairShops={repairShops}
+              onSelectClaim={(claim) => handleOpenClaimDrawer(claim.id, 'overview')}
               onNotify={showToast}
             />
           )}
@@ -1302,16 +1729,23 @@ export default function App() {
               initialSectionNonce={adminSectionRequest.nonce}
               rules={rules}
               onSaveRules={setRules}
+              policyTypes={policyTypes}
+              onSavePolicyTypes={setPolicyTypes}
               shops={repairShops}
               onSaveShops={setRepairShops}
               clients={clients}
               onSaveClients={setClients}
+              onDeleteClient={handleDeleteClient}
               templates={templates}
               onSaveTemplates={setTemplates}
               flowQuestionsConfig={flowQuestionsConfig}
               onSaveFlowQuestionsConfig={handleSaveFlowQuestionsConfig}
               workflowConfig={workflowConfig}
               onSaveWorkflowConfig={handleSaveWorkflowConfig}
+              emlConfig={emlConfig}
+              onSaveEmlConfig={handleSaveEmlConfig}
+              autoDeclarationProfiles={autoDeclarationProfiles}
+              onSaveAutoDeclarationProfiles={handleSaveAutoDeclarationProfiles}
               onResetDefaults={handleResetDefaults}
               corpMailConfig={corpMailConfig}
               onCorpMailConfigChange={setCorpMailConfig}
@@ -1369,9 +1803,11 @@ export default function App() {
         clients={clients}
         claims={claims}
         rules={rules}
+        policyTypes={policyTypes}
         flowQuestionsConfig={flowQuestionsConfig}
         onClose={() => setFlowModalOpen(false)}
         onSavePreliminaryClaim={handleSavePreliminaryClaim}
+        onUpsertClient={handleUpsertClient}
         onDiscardAutoSavedClaim={handleDeleteClaim}
         onLinkToExistingClaim={handleLinkConversationToClaim}
         onOpenFullClaimScreen={(prefill) => {
@@ -1390,17 +1826,44 @@ export default function App() {
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         prefill={modalPrefill}
+        claims={claims}
         clients={clients}
+        onUpsertClient={handleUpsertClient}
         rules={rules}
+        onSaveRules={setRules}
+        policyTypes={policyTypes}
+        onSavePolicyTypes={setPolicyTypes}
         repairShops={repairShops}
+        onQuickCreateShop={(newShop) => {
+          setRepairShops((prev) => {
+            if (prev.some((s) => s.id === newShop.id)) return prev;
+            return [...prev, newShop];
+          });
+          showToast(`Oficina "${newShop.name}" cadastrada e selecionada.`);
+        }}
         templates={templates}
+        autoDeclarationProfiles={autoDeclarationProfiles}
         workflowConfig={workflowConfig}
+        emlConfig={emlConfig}
         workspaceToken={workspaceToken}
         outlookSession={outlookSession}
         corpMailConfig={corpMailConfig}
         onRequireWorkspaceLogin={handleRequireWorkspaceLogin}
         onSignInOutlook={handleSignInOutlook}
         onSaveClaim={handleSaveClaim}
+        onOpenEmlSettings={() => {
+          setAdminSectionRequest((prev) => ({ section: 'eml-pattern', nonce: prev.nonce + 1 }));
+          setActiveTab('admin');
+        }}
+        onOpenAutoDeclarationSettings={() => {
+          setModalOpen(false);
+          setAdminSectionRequest((prev) => ({
+            section: 'auto-declarations',
+            nonce: prev.nonce + 1,
+          }));
+          setActiveTab('admin');
+        }}
+        onNotify={showToast}
       />
 
       {/* Claim Details Slide-Over */}
@@ -1408,8 +1871,22 @@ export default function App() {
         claim={selectedClaim}
         initialTab={drawerInitialTab}
         rules={rules}
+        allClaims={claims}
+        onSaveRules={setRules}
+        onNotify={showToast}
+        policyTypes={policyTypes}
+        repairShops={repairShops}
+        onQuickCreateShop={(newShop) => {
+          setRepairShops((prev) => {
+            if (prev.some((s) => s.id === newShop.id)) return prev;
+            return [...prev, newShop];
+          });
+          showToast(`Oficina "${newShop.name}" cadastrada e selecionada.`);
+        }}
         templates={templates}
+        autoDeclarationProfiles={autoDeclarationProfiles}
         workflowConfig={workflowConfig}
+        emlConfig={emlConfig}
         workspaceUserEmail={workspaceUser?.email ?? null}
         workspaceToken={workspaceToken}
         outlookSession={outlookSession}

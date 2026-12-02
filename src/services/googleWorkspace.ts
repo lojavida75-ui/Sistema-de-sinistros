@@ -8,16 +8,19 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type {
+  AutoDeclarationProfile,
   ClaimRecord,
   ClientRecord,
   DriveFileRef,
   EmailAttachmentRef,
   InsurerRule,
   PdfFormTemplate,
+  PolicyTypeDefinition,
   RepairShop,
   UnifiedEmailMessage,
 } from '../types/claims';
 import { sanitizeFolderSegment } from '../utils/storage';
+import { getClaimDisplayCoverage, hasNarrowedCoverageDisplay } from '../utils/coverageDisplay';
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -219,7 +222,8 @@ export async function createClaimDossierInDrive(
     sanitizeFolderSegment(claim.clientName),
     yearId
   );
-  const shortCov = claim.coverage.split('(')[0].trim();
+  const effectiveCov = getClaimDisplayCoverage(claim);
+  const shortCov = effectiveCov.split('(')[0].trim();
   const claimFolderName = `${claim.occurrenceDate} - ${claim.policyType} - ${sanitizeFolderSegment(shortCov)}`;
   const claimFolderId = await findOrCreateDriveFolder(token, claimFolderName, clientId);
 
@@ -229,7 +233,8 @@ export async function createClaimDossierInDrive(
     `SINISTRO: ${claim.protocol}`,
     `SEGURADO: ${claim.clientName} (${claim.clientDocumentId || 'CPF/CNPJ não informado'})`,
     `SEGURADORA: ${claim.insurer} | APÓLICE: ${claim.policyNumber}`,
-    `COBERTURA: ${claim.coverage}`,
+    `COBERTURA: ${effectiveCov}`,
+    ...(hasNarrowedCoverageDisplay(claim) ? [`COBERTURA APÓLICE: ${claim.coverage}`] : []),
     `DATA OCORRÊNCIA: ${claim.occurrenceDate}`,
     '',
     'CHECKLIST DE DOCUMENTOS:',
@@ -255,6 +260,8 @@ export interface DriveSyncBundle {
   clients: ClientRecord[];
   shops: RepairShop[];
   templates: PdfFormTemplate[];
+  policyTypes?: PolicyTypeDefinition[];
+  autoDeclarationProfiles?: AutoDeclarationProfile[];
   updatedAt: string;
 }
 
@@ -708,7 +715,7 @@ export async function uploadAttachmentToClaimDriveFolder(
       sanitizeFolderSegment(claim.clientName),
       yearId
     );
-    const shortCov = claim.coverage.split('(')[0].trim();
+    const shortCov = getClaimDisplayCoverage(claim).split('(')[0].trim();
     const claimFolderName = `${claim.occurrenceDate} - ${claim.policyType} - ${sanitizeFolderSegment(
       shortCov
     )}`;

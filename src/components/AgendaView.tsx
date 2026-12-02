@@ -10,9 +10,9 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import {
-  POLICY_TYPES,
   type ClaimRecord,
   type PolicyType,
+  type PolicyTypeDefinition,
   type WorkflowAutomationConfig,
   type WorkflowStep,
 } from '../types/claims';
@@ -28,7 +28,7 @@ import {
   type AgendaClaimAlertItem,
   type AgendaTaskItem,
 } from '../utils/workflowEngine';
-import { formatDateTimeBR } from '../utils/storage';
+import { formatDateTimeBR, getAllPolicyTypeNames } from '../utils/storage';
 import { getWorkflowStatusTone } from './ClaimWorkflowTab';
 import { WorkflowChargeModal } from './WorkflowChargeModal';
 
@@ -44,6 +44,7 @@ type AgendaQueueKey =
 interface AgendaViewProps {
   claims: ClaimRecord[];
   config: WorkflowAutomationConfig;
+  policyTypes?: PolicyTypeDefinition[];
   onUpdateClaim: (updated: ClaimRecord) => void;
   onSelectClaim: (claim: ClaimRecord, initialTab?: 'overview' | 'workflow') => void;
   onOpenWorkflowSettings: () => void;
@@ -53,11 +54,13 @@ interface AgendaViewProps {
 export function AgendaView({
   claims,
   config,
+  policyTypes,
   onUpdateClaim,
   onSelectClaim,
   onOpenWorkflowSettings,
   onNotify,
 }: AgendaViewProps) {
+  const policyTypeOptions = useMemo(() => getAllPolicyTypeNames(policyTypes), [policyTypes]);
   const todayYmd = getTodayYmd();
   const snapshot = useMemo(
     () => computeAgendaSnapshot(claims, config, todayYmd),
@@ -274,7 +277,7 @@ export function AgendaView({
             className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
           >
             <option value="Todos">Todos os ramos</option>
-            {POLICY_TYPES.map((pt) => (
+            {policyTypeOptions.map((pt) => (
               <option key={pt} value={pt}>
                 {pt}
               </option>

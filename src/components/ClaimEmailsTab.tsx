@@ -17,6 +17,7 @@ import type {
   ClaimRecord,
   EmailAttachmentRef,
   EmailProvider,
+  EmlPatternConfig,
   InsurerRule,
   UnifiedEmailMessage,
 } from '../types/claims';
@@ -53,6 +54,7 @@ import { formatDateTimeBR } from '../utils/storage';
 interface ClaimEmailsTabProps {
   claim: ClaimRecord;
   rules: InsurerRule[];
+  emlConfig?: EmlPatternConfig;
   workspaceUserEmail: string | null;
   workspaceToken: string | null;
   outlookSession: OutlookUserSession | null;
@@ -68,6 +70,7 @@ interface ClaimEmailsTabProps {
 export function ClaimEmailsTab({
   claim,
   rules,
+  emlConfig,
   workspaceUserEmail,
   workspaceToken,
   outlookSession,
@@ -103,8 +106,8 @@ export function ClaimEmailsTab({
   const [templateKind, setTemplateKind] = useState<ClaimEmailTemplateKind>('sla_followup');
 
   const initialDraft = useMemo(
-    () => buildClaimEmailTemplate('sla_followup', claim, fallbackInsurerEmail),
-    [claim, fallbackInsurerEmail]
+    () => buildClaimEmailTemplate('sla_followup', claim, fallbackInsurerEmail, emlConfig),
+    [claim, fallbackInsurerEmail, emlConfig]
   );
 
   const [toInput, setToInput] = useState(initialDraft.to);
@@ -134,7 +137,7 @@ export function ClaimEmailsTab({
 
   const handleSelectTemplate = (kind: ClaimEmailTemplateKind) => {
     setTemplateKind(kind);
-    const next = buildClaimEmailTemplate(kind, claim, fallbackInsurerEmail);
+    const next = buildClaimEmailTemplate(kind, claim, fallbackInsurerEmail, emlConfig);
     setToInput(next.to);
     setSubjectInput(next.subject);
     setBodyInput(next.body);
@@ -210,11 +213,13 @@ export function ClaimEmailsTab({
   };
 
   const handleOpenInOutlook2019Draft = () => {
+    const tplMeta = buildClaimEmailTemplate(templateKind, claim, fallbackInsurerEmail, emlConfig);
     downloadOutlook2019EmlDraft({
       to: toInput.trim(),
       subject: subjectInput.trim(),
       bodyText: bodyInput.trim(),
-      fileName: `Sinistro_${claim.protocol}_Outlook2019.eml`,
+      fileName: tplMeta.fileName || `Sinistro_${claim.protocol}_Outlook2019.eml`,
+      emlConfig,
     });
     setFeedback({
       type: 'ok',

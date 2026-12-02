@@ -46,6 +46,7 @@ interface EmailSettingsPanelProps {
   onSignInOutlook: () => Promise<OutlookUserSession | null>;
   onSignOutOutlook: () => void;
   onNotify: (msg: string) => void;
+  onOpenEmlSettings?: () => void;
 }
 
 export function EmailSettingsPanel({
@@ -59,6 +60,7 @@ export function EmailSettingsPanel({
   onSignInOutlook,
   onSignOutOutlook,
   onNotify,
+  onOpenEmlSettings,
 }: EmailSettingsPanelProps) {
   const [displayName, setDisplayName] = useState('Dilamar Corretora — Sinistros');
   const [email, setEmail] = useState('');
@@ -532,14 +534,26 @@ export function EmailSettingsPanel({
               </span>
             </label>
 
-            <button
-              type="button"
-              onClick={handleTestOutlook2019Draft}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-md whitespace-nowrap shrink-0"
-            >
-              <Download className="w-3.5 h-3.5 text-blue-700" />
-              <span>Testar rascunho no Outlook 2019</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onOpenEmlSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenEmlSettings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md whitespace-nowrap"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Editar padrão dos e-mails .eml</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleTestOutlook2019Draft}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-md whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-blue-700" />
+                <span>Testar rascunho no Outlook 2019</span>
+              </button>
+            </div>
           </div>
 
           {/* Security Note */}

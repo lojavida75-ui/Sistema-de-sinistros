@@ -1,5 +1,6 @@
 import type {
   AutoBackupConfig,
+  AutoDeclarationProfile,
   BackupDataBundle,
   BackupImportMode,
   BackupRecordCounts,
@@ -9,6 +10,7 @@ import type {
   ClientRecord,
   InsurerRule,
   PdfFormTemplate,
+  PolicyTypeDefinition,
   RepairShop,
   SinistroFlowBackupFile,
 } from '../types/claims';
@@ -99,7 +101,10 @@ export function computeDataFingerprint(bundle: BackupDataBundle): string {
     cl: bundle.clients.map((x) => [x.id, x.name, x.phone, x.policies?.length ?? 0]),
     s: bundle.shops.map((x) => [x.id, x.name, x.phone]),
     t: customTemplates.map((x) => [x.id, x.name, x.fields?.length ?? 0]),
+    pt: (bundle.policyTypes ?? []).map((x) => [x.id, x.name, x.workflowTemplateKey, x.defaultCoverages?.length ?? 0]),
     wf: bundle.workflowConfig ? [bundle.workflowConfig.warningDaysBeforeDue, bundle.workflowConfig.autoPartsChaseIntervalDays] : null,
+    eml: bundle.emlConfig ? [bundle.emlConfig.bodyFormat, bundle.emlConfig.fileNamePattern, bundle.emlConfig.openingSubjectTemplate] : null,
+    adp: (bundle.autoDeclarationProfiles ?? []).map((x) => [x.id, x.name, x.insurer ?? '', x.isDefault ? 1 : 0, x.templateText?.length ?? 0]),
   });
   let hash = 2166136261;
   for (let i = 0; i < raw.length; i++) {
@@ -121,8 +126,11 @@ export function buildBackupPayload(
     clients: bundle.clients,
     shops: bundle.shops,
     templates: customTemplates,
+    policyTypes: bundle.policyTypes,
     flowQuestionsConfig: bundle.flowQuestionsConfig,
     workflowConfig: bundle.workflowConfig,
+    emlConfig: bundle.emlConfig,
+    autoDeclarationProfiles: bundle.autoDeclarationProfiles,
   };
   return {
     format: BACKUP_FORMAT_ID,
@@ -449,14 +457,38 @@ export function validateAndParseBackupJson(rawText: string): BackupValidationRes
     ? (dataContainer.workflowConfig as unknown as BackupDataBundle['workflowConfig'])
     : undefined;
 
+  const emlConfig = isRecordObject(dataContainer.emlConfig)
+    ? (dataContainer.emlConfig as unknown as BackupDataBundle['emlConfig'])
+    : undefined;
+
+  const policyTypes = Array.isArray(dataContainer.policyTypes)
+    ? (dataContainer.policyTypes.filter(
+        (item): item is PolicyTypeDefinition =>
+          isRecordObject(item) && typeof item.name === 'string' && item.name.trim().length > 0
+      ) as PolicyTypeDefinition[])
+    : undefined;
+
+  const autoDeclarationProfiles = Array.isArray(dataContainer.autoDeclarationProfiles)
+    ? (dataContainer.autoDeclarationProfiles.filter(
+        (item): item is AutoDeclarationProfile =>
+          isRecordObject(item) &&
+          typeof item.id === 'string' &&
+          typeof item.name === 'string' &&
+          typeof item.templateText === 'string'
+      ) as AutoDeclarationProfile[])
+    : undefined;
+
   const cleanData: BackupDataBundle = {
     claims,
     rules,
     clients,
     shops,
     templates,
+    policyTypes,
     flowQuestionsConfig,
     workflowConfig,
+    emlConfig,
+    autoDeclarationProfiles,
   };
 
   const normalized: SinistroFlowBackupFile = {
@@ -502,8 +534,12 @@ export function applyBackupBundle(
       clients: incoming.clients,
       shops: incoming.shops,
       templates: [...BUILT_IN_PDF_TEMPLATES, ...customTemplates],
+      policyTypes: incoming.policyTypes ?? current.policyTypes,
       flowQuestionsConfig: incoming.flowQuestionsConfig ?? current.flowQuestionsConfig,
       workflowConfig: incoming.workflowConfig ?? current.workflowConfig,
+      emlConfig: incoming.emlConfig ?? current.emlConfig,
+      autoDeclarationProfiles:
+        incoming.autoDeclarationProfiles ?? current.autoDeclarationProfiles,
     };
   }
 
@@ -522,6 +558,20 @@ export function applyBackupBundle(
     incomingCustomTemplates,
     (t) => t.id
   );
+  const mergedPolicyTypes = incoming.policyTypes
+    ? mergeByKey(
+        current.policyTypes ?? [],
+        incoming.policyTypes,
+        (pt) => pt.name.trim().toLowerCase()
+      )
+    : current.policyTypes;
+  const mergedAutoProfiles = incoming.autoDeclarationProfiles
+    ? mergeByKey(
+        current.autoDeclarationProfiles ?? [],
+        incoming.autoDeclarationProfiles,
+        (p) => p.id
+      )
+    : current.autoDeclarationProfiles;
 
   return {
     claims: mergedClaims,
@@ -529,8 +579,11 @@ export function applyBackupBundle(
     clients: mergedClients,
     shops: mergedShops,
     templates: [...BUILT_IN_PDF_TEMPLATES, ...mergedCustomTemplates],
+    policyTypes: mergedPolicyTypes,
     flowQuestionsConfig: incoming.flowQuestionsConfig ?? current.flowQuestionsConfig,
     workflowConfig: incoming.workflowConfig ?? current.workflowConfig,
+    emlConfig: incoming.emlConfig ?? current.emlConfig,
+    autoDeclarationProfiles: mergedAutoProfiles,
   };
 }
 

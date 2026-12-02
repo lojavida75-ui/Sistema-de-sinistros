@@ -1,9 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   X,
-  FolderTree,
-  CheckSquare,
-  Square,
   Copy,
   Check,
   Mail,
@@ -13,7 +10,6 @@ import {
   Trash2,
   Download,
   Printer,
-  HardDrive,
   ExternalLink,
   AlertCircle,
   MessageCircle,
@@ -23,23 +19,31 @@ import {
   Edit3,
   CalendarClock,
   CheckCircle2,
+  FileUp,
 } from 'lucide-react';
+import { normalizeAndSplitCoverages } from '../utils/coverageNormalization';
 import {
   CLAIM_STAGES,
   PRELIMINARY_CLAIM_STATUSES,
   WHATSAPP_CONTACT_RELATIONS,
   type AddressInfo,
+  type AutoDeclarationProfile,
   type AutoInvolvement,
   type BoletoStatus,
   type ClaimEmailRef,
   type ClaimRecord,
   type ClaimStage,
   type EmailProvider,
+  type EmlPatternConfig,
   type InsurerRule,
   type LinkedWhatsAppContact,
   type PdfFormTemplate,
+  type PolicyTypeDefinition,
   type PreliminaryClaimStatus,
+  type RepairShop,
+  type ThirdPartyInfo,
   type WorkflowAutomationConfig,
+  type WorkshopIndication,
 } from '../types/claims';
 import { mapRelationToRole } from '../utils/flowIntakeEngine';
 import { DEFAULT_CLAIM_OPENING_EMAIL } from '../data/insurers';
@@ -55,22 +59,60 @@ import {
   computeSlaStatus,
   formatDateBR,
   formatDateTimeBR,
+  loadEmlPatternConfig,
 } from '../utils/storage';
+import {
+  getClaimDisplayCoverage,
+  hasNarrowedCoverageDisplay,
+} from '../utils/coverageDisplay';
+import {
+  buildClaimRecordVariables,
+  buildOpeningEmailFromConfig,
+  formatEmlFileName,
+} from '../utils/emlTemplates';
 import { BoletoStatusBadge, SlaStatusText } from './StatusText';
 import { downloadPdfBytes, generateFilledPdf, printPdfBytes } from '../utils/pdfFiller';
-import { createClaimDossierInDrive } from '../services/googleWorkspace';
+import {
+  BUILT_IN_AUTO_DECLARATION_PROFILES,
+  buildAutoDeclarationPdfFileName,
+  buildAutoDeclarationWhatsAppUrl,
+  formatDriverSummary,
+  generateAutoDeclarationPdfBytes,
+  hasThirdPartyContent,
+  normalizeThirdPartiesList,
+  renderAutoDeclarationText,
+  resolveBestAutoDeclarationProfile,
+} from '../utils/autoDeclaration';
 import type { OutlookUserSession } from '../services/outlookMail';
 import type { CorpMailConfig } from '../services/corporateMail';
 import { downloadOutlook2019EmlDraft } from '../services/emailHelpers';
+import { ClaimChecklistSection } from './ClaimChecklistSection';
 import { ClaimEmailsTab } from './ClaimEmailsTab';
+import { ClaimFollowUpSidebar } from './ClaimFollowUpSidebar';
 import { ClaimWorkflowTab, getWorkflowStatusTone } from './ClaimWorkflowTab';
+import { WorkshopSelectorField } from './WorkshopSelectorField';
+import {
+  base64ToUint8Array,
+  downloadStoredPolicyFile,
+  formatPolicyAttachmentName,
+  loadStoredPolicyFile,
+  saveStoredPolicyFile,
+} from '../utils/policyFileStorage';
 
 interface ClaimDetailDrawerProps {
   claim: ClaimRecord | null;
   initialTab?: 'overview' | 'workflow';
   rules: InsurerRule[];
+  allClaims?: ClaimRecord[];
+  onSaveRules?: (nextRules: InsurerRule[]) => void;
+  onNotify?: (msg: string) => void;
+  policyTypes?: PolicyTypeDefinition[];
+  repairShops?: RepairShop[];
+  onQuickCreateShop?: (shop: RepairShop) => void;
   templates: PdfFormTemplate[];
+  autoDeclarationProfiles?: AutoDeclarationProfile[];
   workflowConfig?: WorkflowAutomationConfig;
+  emlConfig?: EmlPatternConfig;
   workspaceUserEmail: string | null;
   workspaceToken: string | null;
   outlookSession: OutlookUserSession | null;
@@ -103,8 +145,16 @@ export function ClaimDetailDrawer({
   claim,
   initialTab = 'overview',
   rules,
+  allClaims = [],
+  onSaveRules,
+  onNotify,
+  policyTypes,
+  repairShops = [],
+  onQuickCreateShop,
   templates,
+  autoDeclarationProfiles = BUILT_IN_AUTO_DECLARATION_PROFILES,
   workflowConfig = DEFAULT_WORKFLOW_CONFIG,
+  emlConfig,
   workspaceUserEmail,
   workspaceToken,
   outlookSession,
@@ -121,11 +171,24 @@ export function ClaimDetailDrawer({
   onOpenEmailCenter,
   onOpenWorkflowSettings,
 }: ClaimDetailDrawerProps) {
+  const resolvedEmlConfig = useMemo(() => emlConfig ?? loadEmlPatternConfig(), [emlConfig, claim?.id]);
+  const resolvedAutoProfiles = useMemo(
+    () =>
+      autoDeclarationProfiles && autoDeclarationProfiles.length > 0
+        ? autoDeclarationProfiles
+        : BUILT_IN_AUTO_DECLARATION_PROFILES,
+    [autoDeclarationProfiles]
+  );
   const [drawerTab, setDrawerTab] = useState<'overview' | 'workflow' | 'emails' | 'whatsapp' | 'history'>(
     initialTab
   );
-  const [copiedFolder, setCopiedFolder] = useState(false);
+  const [mobilePane, setMobilePane] = useState<'details' | 'followup'>('details');
   const [copiedWaContact, setCopiedWaContact] = useState(false);
+  const [copiedAutoDecl, setCopiedAutoDecl] = useState(false);
+  const [busyAutoDeclPdf, setBusyAutoDeclPdf] = useState<'download' | 'print' | null>(null);
+  const [editingAutoDecl, setEditingAutoDecl] = useState(false);
+  const [autoDeclDraftText, setAutoDeclDraftText] = useState('');
+  const [autoDeclSelectedProfileId, setAutoDeclSelectedProfileId] = useState('');
   const [waSaveFeedback, setWaSaveFeedback] = useState<string | null>(null);
   const [editWaAlias, setEditWaAlias] = useState('');
   const [editWaPhone, setEditWaPhone] = useState('');
@@ -136,19 +199,16 @@ export function ClaimDetailDrawer({
   const [extraWaPhone, setExtraWaPhone] = useState('');
   const [extraWaRelation, setExtraWaRelation] = useState('Terceiro (Auto)');
   const [tpInvolvement, setTpInvolvement] = useState<AutoInvolvement>('segurado');
-  const [tpName, setTpName] = useState('');
-  const [tpDoc, setTpDoc] = useState('');
-  const [tpPhone, setTpPhone] = useState('');
-  const [tpVehicle, setTpVehicle] = useState('');
-  const [tpPlate, setTpPlate] = useState('');
-  const [tpNotes, setTpNotes] = useState('');
+  const [editInsuredWorkshop, setEditInsuredWorkshop] = useState<WorkshopIndication | undefined>(
+    undefined
+  );
+  const [editThirdParties, setEditThirdParties] = useState<ThirdPartyInfo[]>([{ id: 'tp-1' }]);
+  const [activeEditTpIdx, setActiveEditTpIdx] = useState(0);
   const [tpSavedFeedback, setTpSavedFeedback] = useState(false);
   const [noteInput, setNoteInput] = useState('');
   const [busyTemplateId, setBusyTemplateId] = useState<string | null>(null);
+  const [policyDocBusy, setPolicyDocBusy] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
-  const [confirmDriveSave, setConfirmDriveSave] = useState(false);
-  const [driveSaving, setDriveSaving] = useState(false);
-  const [driveFeedback, setDriveFeedback] = useState<string | null>(null);
   const [showAllForms, setShowAllForms] = useState(false);
   const [showExternalSentForm, setShowExternalSentForm] = useState(false);
   const [extNoticeDate, setExtNoticeDate] = useState(getTodayYmd());
@@ -159,12 +219,17 @@ export function ClaimDetailDrawer({
 
   useEffect(() => {
     setDrawerTab(initialTab);
+    setMobilePane('details');
     setShowExternalSentForm(false);
     setExtNoticeDate(getTodayYmd());
     setExtClaimNumber(claim?.insurerClaimNumber ?? '');
     setExtChannel('E-mail enviado fora do sistema');
     setExtAutoDownloadEml(true);
     setExtBusy(false);
+    setEditingAutoDecl(false);
+    setAutoDeclDraftText('');
+    setAutoDeclSelectedProfileId('');
+    setCopiedAutoDecl(false);
   }, [claim?.id, claim?.insurerClaimNumber, initialTab]);
 
   useEffect(() => {
@@ -188,12 +253,10 @@ export function ClaimDetailDrawer({
     setExtraWaPhone('');
     setExtraWaRelation('Terceiro (Auto)');
     setTpInvolvement(claim.autoInvolvement ?? 'segurado');
-    setTpName(claim.thirdPartyInfo?.name ?? '');
-    setTpDoc(claim.thirdPartyInfo?.documentId ?? '');
-    setTpPhone(claim.thirdPartyInfo?.phone ?? '');
-    setTpVehicle(claim.thirdPartyInfo?.vehicleModel ?? '');
-    setTpPlate(claim.thirdPartyInfo?.vehiclePlate ?? '');
-    setTpNotes(claim.thirdPartyInfo?.notes ?? '');
+    setEditInsuredWorkshop(claim.insuredWorkshop);
+    const normalized = normalizeThirdPartiesList(claim.thirdParties, claim.thirdPartyInfo);
+    setEditThirdParties(normalized.length > 0 ? normalized : [{ id: 'tp-1' }]);
+    setActiveEditTpIdx(0);
     setTpSavedFeedback(false);
     setWaSaveFeedback(null);
   }, [claim]);
@@ -228,16 +291,6 @@ export function ClaimDetailDrawer({
         claim.bankAccount.accountType ||
         claim.bankAccount.holderCpf)
   );
-
-  const handleCopyFolder = async () => {
-    try {
-      await navigator.clipboard.writeText(claim.driveFolderPath);
-      setCopiedFolder(true);
-      setTimeout(() => setCopiedFolder(false), 1800);
-    } catch {
-      // Clipboard fallback ignored
-    }
-  };
 
   const handleStageChange = (newStage: ClaimStage) => {
     if (newStage === claim.stage) return;
@@ -282,44 +335,30 @@ export function ClaimDetailDrawer({
     });
   };
 
-  const handleToggleChecklistItem = (itemId: string) => {
-    const target = claim.checklist.find((i) => i.id === itemId);
-    if (!target) return;
-    const nextReceived = !target.received;
-    const nowIso = new Date().toISOString();
-
-    onUpdateClaim({
-      ...claim,
-      checklist: claim.checklist.map((i) =>
-        i.id === itemId ? { ...i, received: nextReceived } : i
-      ),
-      history: [
-        ...claim.history,
-        {
-          id: `h-${Date.now()}`,
-          timestamp: nowIso,
-          action: nextReceived
-            ? `Documento recebido: ${target.label}`
-            : `Documento desmarcado: ${target.label}`,
-          actor: 'Operador Corretora',
-        },
-      ],
-    });
-  };
-
   const handleAddNote = (e: React.FormEvent) => {
     e.preventDefault();
     if (!noteInput.trim()) return;
     const nowIso = new Date().toISOString();
+    const cleanNote = noteInput.trim();
     onUpdateClaim({
       ...claim,
+      followUpChat: [
+        ...(Array.isArray(claim.followUpChat) ? claim.followUpChat : []),
+        {
+          id: `chat-${Date.now()}`,
+          timestamp: nowIso,
+          tag: 'acompanhamento',
+          message: cleanNote,
+          actor: 'Operador Corretora',
+        },
+      ],
       history: [
         ...claim.history,
         {
           id: `h-${Date.now()}`,
           timestamp: nowIso,
           action: 'Registro de acompanhamento',
-          detail: noteInput.trim(),
+          detail: cleanNote,
           actor: 'Operador Corretora',
         },
       ],
@@ -386,57 +425,83 @@ export function ClaimDetailDrawer({
 
   const handleSaveThirdPartyAuto = () => {
     const nowIso = new Date().toISOString();
-    const updatedThirdParty =
+    const cleanedThirds: ThirdPartyInfo[] =
       tpInvolvement === 'segurado'
-        ? undefined
-        : {
-            name: tpName.trim() || undefined,
-            documentId: tpDoc.trim() || undefined,
-            phone: tpPhone.trim() || undefined,
-            vehicleModel: tpVehicle.trim() || undefined,
-            vehiclePlate: tpPlate.trim().toUpperCase() || undefined,
-            notes: tpNotes.trim() || undefined,
-          };
+        ? []
+        : editThirdParties
+            .map((tp, idx) => ({
+              id: tp.id || `tp-${idx + 1}`,
+              name: tp.name?.trim() || undefined,
+              documentId: tp.documentId?.trim() || undefined,
+              phone: tp.phone?.trim() || undefined,
+              vehicleModel: tp.vehicleModel?.trim() || undefined,
+              vehiclePlate: tp.vehiclePlate?.trim().toUpperCase() || undefined,
+              workshop: tp.workshop?.shopId ? tp.workshop : undefined,
+              notes: tp.notes?.trim() || undefined,
+            }))
+            .filter((tp) => hasThirdPartyContent(tp));
 
     const existingLinked = Array.isArray(claim.linkedWhatsappContacts)
       ? [...claim.linkedWhatsappContacts]
       : [];
-    if (
-      updatedThirdParty?.phone &&
-      !existingLinked.some(
-        (c) =>
-          c.phone.replace(/\D/g, '').slice(-8) ===
-          updatedThirdParty.phone!.replace(/\D/g, '').slice(-8)
-      )
-    ) {
-      existingLinked.push({
-        id: `wa-${Date.now()}`,
-        phone: updatedThirdParty.phone,
-        alias: updatedThirdParty.name || 'Terceiro (Auto)',
-        relation: 'Terceiro (Auto)',
-        role: 'terceiro',
-        linkedAt: nowIso,
-      });
+
+    for (const tp of cleanedThirds) {
+      if (
+        tp.phone &&
+        !existingLinked.some(
+          (c) =>
+            c.phone.replace(/\D/g, '').slice(-8) === tp.phone!.replace(/\D/g, '').slice(-8)
+        )
+      ) {
+        existingLinked.push({
+          id: `wa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          phone: tp.phone,
+          alias: tp.name || 'Terceiro (Auto)',
+          relation: 'Terceiro (Auto)',
+          role: 'terceiro',
+          linkedAt: nowIso,
+        });
+      }
     }
+
+    const nextInsuredWorkshop =
+      tpInvolvement !== 'terceiro' && editInsuredWorkshop?.shopId
+        ? editInsuredWorkshop
+        : undefined;
+
+    const detailParts = [
+      `Envolvimento: ${tpInvolvement}`,
+      nextInsuredWorkshop ? `Oficina Segurado: ${nextInsuredWorkshop.shopName}` : '',
+      cleanedThirds.length > 0
+        ? `Terceiros (${cleanedThirds.length}): ${cleanedThirds
+            .map(
+              (tp, idx) =>
+                [
+                  cleanedThirds.length > 1 ? `T${idx + 1}` : '',
+                  tp.name || tp.vehiclePlate || 'Sem nome',
+                  tp.workshop?.shopName ? `Oficina: ${tp.workshop.shopName}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' - ')
+            )
+            .join('; ')}`
+        : '',
+    ].filter(Boolean);
 
     onUpdateClaim({
       ...claim,
       autoInvolvement: tpInvolvement,
-      thirdPartyInfo: updatedThirdParty,
+      insuredWorkshop: nextInsuredWorkshop,
+      thirdPartyInfo: cleanedThirds[0],
+      thirdParties: cleanedThirds.length > 0 ? cleanedThirds : undefined,
       linkedWhatsappContacts: existingLinked.length > 0 ? existingLinked : claim.linkedWhatsappContacts,
       history: [
         ...claim.history,
         {
           id: `h-${Date.now()}`,
           timestamp: nowIso,
-          action: 'Dados de Automóvel / Terceiro atualizados',
-          detail: [
-            `Envolvimento: ${tpInvolvement}`,
-            tpName.trim() ? `Terceiro: ${tpName.trim()}` : '',
-            tpPlate.trim() ? `Placa: ${tpPlate.trim().toUpperCase()}` : '',
-          ]
-            .filter(Boolean)
-            .join(' · '),
+          action: 'Dados de Automóvel / Oficinas e Terceiros atualizados',
+          detail: detailParts.join(' · '),
           actor: 'Operador Corretora',
         },
       ],
@@ -539,99 +604,84 @@ export function ClaimDetailDrawer({
     }
   };
 
-  const handleConfirmSaveToDrive = async () => {
-    setPdfError(null);
-    setDriveFeedback(null);
-    setDriveSaving(true);
-    try {
-      const token = workspaceToken || (await onRequireWorkspaceLogin());
-      if (!token) {
-        setDriveSaving(false);
-        return;
-      }
-
-      const attachments: Array<{ name: string; mimeType: string; bytes: Uint8Array }> = [];
-      for (const tpl of matchingTemplates) {
-        try {
-          const bytes = await generateFilledPdf(tpl, claim);
-          const safeName = `${tpl.name.replace(/[^\w\d-]+/g, '_')}_${claim.protocol}.pdf`;
-          attachments.push({ name: safeName, mimeType: 'application/pdf', bytes });
-        } catch {
-          // Continue saving dossier even if a single template fails
-        }
-      }
-
-      const result = await createClaimDossierInDrive(token, claim, attachments);
-      const nowIso = new Date().toISOString();
-      onUpdateClaim({
-        ...claim,
-        driveFolderId: result.folderId,
-        driveFiles: result.uploadedFiles,
-        history: [
-          ...claim.history,
-          {
-            id: `h-${Date.now()}`,
-            timestamp: nowIso,
-            action: 'Dossiê salvo no Google Drive',
-            detail: `${result.uploadedFiles.length} arquivo(s) enviados para ${claim.driveFolderPath}`,
-            actor: 'Google Drive',
-          },
-        ],
-      });
-      setConfirmDriveSave(false);
-      setDriveFeedback(
-        `${result.uploadedFiles.length} arquivo(s) salvos na pasta do sinistro no Google Drive.`
-      );
-    } catch (err) {
-      setPdfError(
-        err instanceof Error ? err.message : 'Não foi possível salvar no Google Drive.'
-      );
-    } finally {
-      setDriveSaving(false);
-    }
-  };
-
   const handleDownloadClaimEml = async (target: ClaimRecord) => {
+    const displayCoverage = getClaimDisplayCoverage(target);
     const matchedRule =
       rules.find(
         (r) =>
           r.insurer.toLowerCase() === target.insurer.toLowerCase() &&
+          r.policyType === target.policyType &&
+          !r.applyToAllCoverages &&
+          r.coverage.toLowerCase() === displayCoverage.toLowerCase()
+      ) ??
+      rules.find(
+        (r) =>
+          r.insurer.toLowerCase() === target.insurer.toLowerCase() &&
+          r.policyType === target.policyType &&
+          !r.applyToAllCoverages &&
+          r.coverage.toLowerCase() === target.coverage.toLowerCase()
+      ) ??
+      rules.find(
+        (r) =>
+          r.insurer.toLowerCase() === target.insurer.toLowerCase() &&
+          r.policyType === target.policyType &&
+          Boolean(r.applyToAllCoverages)
+      ) ??
+      rules.find(
+        (r) =>
+          r.insurer.toLowerCase() === target.insurer.toLowerCase() &&
           r.policyType === target.policyType
-      ) ?? rules.find((r) => r.insurer.toLowerCase() === target.insurer.toLowerCase());
+      ) ??
+      rules.find((r) => r.insurer.toLowerCase() === target.insurer.toLowerCase());
+
+    const builtFromPattern = buildOpeningEmailFromConfig(
+      {
+        protocol: target.protocol,
+        insurerClaimNumber: target.insurerClaimNumber,
+        insurer: target.insurer,
+        clientName: target.clientName,
+        clientDocumentId: target.clientDocumentId,
+        clientPhone: target.clientPhone,
+        whatsappAlias: target.whatsappAlias,
+        whatsappPhone: target.whatsappPhone,
+        whatsappRelation: target.whatsappContactRelation,
+        clientEmail: target.clientEmail,
+        policyNumber: target.policyNumber,
+        vigenciaStart: target.policyVigenciaStart,
+        vigenciaEnd: target.policyVigenciaEnd,
+        policyType: target.policyType,
+        coverage: displayCoverage,
+        officialCoverage: target.coverage,
+        vehiclePlate: target.vehiclePlate,
+        vehicleModel: target.vehicleModel,
+        autoInvolvement: target.autoInvolvement,
+        insuredWorkshop: target.insuredWorkshop,
+        thirdParties: normalizeThirdPartiesList(target.thirdParties, target.thirdPartyInfo),
+        riskAddressText: formatAddressLine(target.riskAddress),
+        occurrenceDate: target.occurrenceDate,
+        estimatedLoss: target.estimatedLoss,
+        occurrenceDescription: target.occurrenceDescription,
+        formName: matchedRule?.formName ?? 'Aviso de Sinistro',
+        driveFolderPreview: target.driveFolderPath,
+        checklist: target.checklist,
+        slaDays: target.slaDays,
+        stage: target.stage,
+      },
+      resolvedEmlConfig
+    );
 
     const to = (
       target.emailRecipient ||
       matchedRule?.insurerEmail ||
       DEFAULT_CLAIM_OPENING_EMAIL
     ).trim();
-    const subject = (
-      target.emailSubject ||
-      `Aviso de Sinistro — ${target.insurer} — ${target.clientName} (${target.protocol})`
-    ).trim();
-    const bodyText = (
-      target.emailBody ||
-      [
-        `Prezados (${target.insurer}),`,
-        '',
-        'Segue comunicado de abertura de sinistro para registro e providências:',
-        '',
-        `• Protocolo interno: ${target.protocol}`,
-        `• Segurado: ${target.clientName}${target.clientDocumentId ? ` (CPF/CNPJ: ${target.clientDocumentId})` : ''}`,
-        `• Telefone / WhatsApp: ${target.clientPhone || target.whatsappPhone || 'Não informado'}`,
-        `• Apólice: ${target.policyNumber || 'A confirmar'} · Ramo: ${target.policyType}`,
-        target.vehiclePlate ? `• Placa: ${target.vehiclePlate}` : '',
-        `• Cobertura / Tipo: ${target.coverage}`,
-        `• Data da ocorrência: ${formatDateBR(target.occurrenceDate)}`,
-        '',
-        'Resumo do ocorrido:',
-        target.occurrenceDescription || 'Sem relato adicional.',
-        '',
-        'Atenciosamente,',
-        'Dilamar Corretora de Seguros',
-      ]
-        .filter((line) => line !== '')
-        .join('\n')
-    ).trim();
+    const subject = (target.emailSubject || builtFromPattern.subject).trim();
+    const bodyText = (target.emailBody || builtFromPattern.body).trim();
+    const emlFileName = formatEmlFileName(
+      resolvedEmlConfig.fileNamePattern,
+      buildClaimRecordVariables(target, resolvedEmlConfig),
+      builtFromPattern.fileName
+    );
 
     const attachments: Array<{ name: string; mimeType: string; bytes: Uint8Array }> = [];
     for (const tpl of matchingTemplates) {
@@ -646,22 +696,150 @@ export function ClaimDetailDrawer({
         // Keep generating EML even if one template fails
       }
     }
+    if (target.policyDocument?.fileId) {
+      try {
+        const loaded = await loadStoredPolicyFile(target.policyDocument.fileId);
+        if (loaded?.base64) {
+          attachments.push({
+            name: formatPolicyAttachmentName(
+              loaded.name || target.policyDocument.name,
+              target.policyNumber
+            ),
+            mimeType: loaded.mimeType || target.policyDocument.mimeType || 'application/pdf',
+            bytes: base64ToUint8Array(loaded.base64),
+          });
+        }
+      } catch {
+        // Keep generating EML even if policy file retrieval fails
+      }
+    }
 
     downloadOutlook2019EmlDraft({
       to,
       subject,
       bodyText,
-      fileName: `Abertura_${target.protocol}_Outlook2019.eml`,
+      fileName: emlFileName,
       attachments,
+      emlConfig: resolvedEmlConfig,
     });
+  };
+
+  const handleDownloadClaimPolicy = async () => {
+    if (!claim.policyDocument?.fileId) return;
+    setPdfError(null);
+    setPolicyDocBusy(true);
+    try {
+      const ok = await downloadStoredPolicyFile({
+        policyDocument: claim.policyDocument,
+        fallbackName: formatPolicyAttachmentName(claim.policyDocument.name, claim.policyNumber),
+      });
+      if (!ok) {
+        setPdfError('PDF da apólice não encontrado no armazenamento local ou no servidor.');
+      }
+    } finally {
+      setPolicyDocBusy(false);
+    }
+  };
+
+  const handleAttachClaimPolicyFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPdfError(null);
+    setPolicyDocBusy(true);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = reader.result as string;
+        const base64 = dataUrl.split(',')[1] ?? '';
+        const mimeType =
+          file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/pdf');
+        const ref = await saveStoredPolicyFile({
+          fileId: claim.policyDocument?.fileId,
+          name: file.name,
+          mimeType,
+          base64,
+        });
+        onUpdateClaim({
+          ...claim,
+          policyDocument: ref,
+          history: [
+            ...claim.history,
+            {
+              id: `h-${Date.now()}`,
+              timestamp: new Date().toISOString(),
+              action: 'Apólice PDF salva no sistema',
+              detail: file.name,
+              actor: 'Operador Corretora',
+            },
+          ],
+        });
+      } catch (err) {
+        setPdfError(err instanceof Error ? err.message : 'Falha ao salvar PDF da apólice.');
+      } finally {
+        setPolicyDocBusy(false);
+        e.target.value = '';
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40" onClick={onClose}>
       <div
-        className="w-full max-w-2xl bg-white h-full border-l border-slate-200 flex flex-col shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl lg:max-w-[1140px] bg-white h-full border-l border-slate-200 flex flex-col lg:flex-row shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Mobile Switcher (< lg) */}
+        <div className="lg:hidden px-4 py-2 border-b border-slate-200 bg-slate-100 flex items-center justify-between gap-2 shrink-0">
+          <div className="inline-flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md">
+            <button
+              type="button"
+              onClick={() => setMobilePane('details')}
+              className={`px-3 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                mobilePane === 'details'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Detalhes do Sinistro
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('followup')}
+              className={`px-3 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap tabular-nums ${
+                mobilePane === 'followup'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Pendências &amp; Chat ({claim.followUpChat?.length ?? 0})
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-slate-500 hover:text-slate-900 rounded-md"
+            aria-label="Fechar detalhes"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Always-Visible Left Fixed Column: Pendencies & Follow-up Chat */}
+        <div
+          className={`${
+            mobilePane === 'followup' ? 'flex flex-1 min-h-0' : 'hidden'
+          } lg:flex lg:w-[400px] xl:w-[430px] shrink-0 lg:border-r border-slate-200 flex-col h-full overflow-hidden`}
+        >
+          <ClaimFollowUpSidebar claim={claim} onUpdateClaim={onUpdateClaim} />
+        </div>
+
+        {/* Right Column: Existing Claim Details */}
+        <div
+          className={`${
+            mobilePane === 'details' ? 'flex flex-1 min-h-0' : 'hidden'
+          } lg:flex flex-1 min-w-0 flex-col h-full overflow-hidden bg-white`}
+        >
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
           <div>
@@ -700,7 +878,7 @@ export function ClaimDetailDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
+            className="hidden lg:inline-flex p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
             aria-label="Fechar detalhes"
           >
             <X className="w-5 h-5" />
@@ -772,6 +950,30 @@ export function ClaimDetailDrawer({
           >
             Histórico ({claim.history.length})
           </button>
+
+          {claim.policyDocument?.fileId ? (
+            <button
+              type="button"
+              disabled={policyDocBusy}
+              onClick={() => void handleDownloadClaimPolicy()}
+              title={`Baixar ${claim.policyDocument.name}`}
+              className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Download className="w-3 h-3" />
+              <span>{policyDocBusy ? 'Baixando...' : 'Baixar Apólice'}</span>
+            </button>
+          ) : (
+            <label className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:border-blue-400 rounded-md cursor-pointer whitespace-nowrap shrink-0">
+              <input
+                type="file"
+                accept="application/pdf"
+                onChange={handleAttachClaimPolicyFile}
+                className="hidden"
+              />
+              <FileUp className="w-3 h-3 text-blue-700" />
+              <span>Anexar Apólice</span>
+            </label>
+          )}
         </div>
 
         {/* Body */}
@@ -1033,6 +1235,7 @@ export function ClaimDetailDrawer({
                               insurerClaimNumber: extClaimNumber,
                               externalEmailSent: true,
                               externalEmailChannel: extChannel,
+                              policyTypes,
                             },
                             workflowConfig
                           );
@@ -1066,7 +1269,14 @@ export function ClaimDetailDrawer({
               </div>
               <div>
                 <span className="text-slate-500">Cobertura Aberta:</span>
-                <p className="font-medium text-slate-900 mt-0.5">{claim.coverage}</p>
+                <p className="font-medium text-slate-900 mt-0.5">
+                  {getClaimDisplayCoverage(claim)}
+                </p>
+                {hasNarrowedCoverageDisplay(claim) && (
+                  <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                    Apólice: {claim.coverage}
+                  </p>
+                )}
               </div>
               <div>
                 <span className="text-slate-500">Apólice:</span>
@@ -1093,12 +1303,40 @@ export function ClaimDetailDrawer({
                   <p className="font-medium text-slate-900 mt-0.5">{claim.paymentMethod}</p>
                 </div>
               )}
-              {claim.vehiclePlate && (
+              {(claim.vehicleModel || claim.vehiclePlate) && (
                 <div>
-                  <span className="text-slate-500">Placa:</span>
+                  <span className="text-slate-500">Veículo / Placa:</span>
                   <p className="font-mono font-semibold text-slate-900 mt-0.5">
-                    {claim.vehiclePlate}
+                    {[claim.vehicleModel, claim.vehiclePlate].filter(Boolean).join(' · ')}
                   </p>
+                </div>
+              )}
+              {claim.policyType === 'Auto' && (claim.occurrenceTime || claim.occurrenceLocation || claim.occurrenceCity) && (
+                <div className="sm:col-span-2">
+                  <span className="text-slate-500">Local / Horário do Acidente:</span>
+                  <p className="font-medium text-slate-900 mt-0.5">
+                    {[
+                      claim.occurrenceTime ? `Por volta das ${claim.occurrenceTime}` : '',
+                      claim.occurrenceLocation,
+                      claim.occurrenceCity,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                </div>
+              )}
+              {claim.policyType === 'Auto' && claim.driverInfo && (
+                <div className="sm:col-span-2">
+                  <span className="text-slate-500">Condutor no Acidente:</span>
+                  <p className="font-medium text-slate-900 mt-0.5">
+                    {formatDriverSummary(claim.driverInfo, claim.clientName)}
+                  </p>
+                </div>
+              )}
+              {claim.policyType === 'Auto' && claim.identifiedDamages && (
+                <div className="sm:col-span-2">
+                  <span className="text-slate-500">Danos Identificados:</span>
+                  <p className="text-slate-800 mt-0.5">{claim.identifiedDamages}</p>
                 </div>
               )}
               <div>
@@ -1166,11 +1404,257 @@ export function ClaimDetailDrawer({
                 <div className="sm:col-span-2 pt-1 border-t border-slate-100">
                   <span className="text-slate-500">Coberturas Contratadas:</span>
                   <p className="text-slate-800 mt-0.5 leading-relaxed">
-                    {claim.contractedCoverages.join(' · ')}
+                    {normalizeAndSplitCoverages(
+                      claim.contractedCoverages,
+                      claim.contractedCoverageDetails
+                    )
+                      .entries.map((entry) =>
+                        entry.detail ? `${entry.name} (${entry.detail})` : entry.name
+                      )
+                      .join(' · ')}
                   </p>
                 </div>
               )}
             </div>
+
+            {/* Declaração de Sinistro Automotivo (Auto claims) */}
+            {claim.policyType === 'Auto' && (() => {
+              const matchedAutoProf = resolveBestAutoDeclarationProfile({
+                profiles: resolvedAutoProfiles,
+                preferredProfileId: autoDeclSelectedProfileId || claim.autoDeclaration?.profileId,
+                insurer: claim.insurer,
+                involvement: claim.autoInvolvement,
+                driverIsDifferent: Boolean(claim.driverInfo && !claim.driverInfo.isInsured),
+                coverage: claim.coverage,
+              });
+              const defaultRendered = renderAutoDeclarationText(matchedAutoProf, {
+                clientName: claim.clientName,
+                clientDocumentId: claim.clientDocumentId,
+                occurrenceDate: claim.occurrenceDate,
+                occurrenceTime: claim.occurrenceTime,
+                occurrenceLocation: claim.occurrenceLocation,
+                occurrenceCity: claim.occurrenceCity,
+                vehicleModel: claim.vehicleModel,
+                vehiclePlate: claim.vehiclePlate,
+                occurrenceDescription: claim.occurrenceDescription,
+                identifiedDamages: claim.identifiedDamages,
+                autoInvolvement: claim.autoInvolvement,
+                thirdParties: claim.thirdParties,
+                thirdPartyInfo: claim.thirdPartyInfo,
+                driverInfo: claim.driverInfo,
+                policyNumber: claim.policyNumber,
+                insurer: claim.insurer,
+              });
+              const currentDeclText = editingAutoDecl
+                ? autoDeclDraftText
+                : claim.autoDeclaration?.renderedText || defaultRendered;
+
+              return (
+                <div className="p-4 bg-white border border-slate-200 rounded-md space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-900">
+                        Declaração de Sinistro Automotivo
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        {claim.autoDeclaration?.profileName || matchedAutoProf.name}
+                        {claim.autoDeclaration?.mode === 'manual' ? ' · Editada manualmente' : ' · Gerada via perfil'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        disabled={busyAutoDeclPdf !== null}
+                        onClick={async () => {
+                          setBusyAutoDeclPdf('download');
+                          try {
+                            const bytes = await generateAutoDeclarationPdfBytes(currentDeclText, {
+                              protocol: claim.protocol,
+                              insurer: claim.insurer,
+                              policyNumber: claim.policyNumber,
+                              clientName: claim.clientName,
+                              clientDocumentId: claim.clientDocumentId,
+                              vehiclePlate: claim.vehiclePlate,
+                            });
+                            downloadPdfBytes(
+                              bytes,
+                              buildAutoDeclarationPdfFileName({
+                                vehiclePlate: claim.vehiclePlate,
+                                protocol: claim.protocol,
+                                clientName: claim.clientName,
+                              })
+                            );
+                          } finally {
+                            setBusyAutoDeclPdf(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{busyAutoDeclPdf === 'download' ? 'Gerando...' : 'PDF'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAutoDeclPdf !== null}
+                        onClick={async () => {
+                          setBusyAutoDeclPdf('print');
+                          try {
+                            const bytes = await generateAutoDeclarationPdfBytes(currentDeclText, {
+                              protocol: claim.protocol,
+                              insurer: claim.insurer,
+                              policyNumber: claim.policyNumber,
+                              clientName: claim.clientName,
+                              clientDocumentId: claim.clientDocumentId,
+                              vehiclePlate: claim.vehiclePlate,
+                            });
+                            printPdfBytes(bytes);
+                          } finally {
+                            setBusyAutoDeclPdf(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Imprimir</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(currentDeclText);
+                            setCopiedAutoDecl(true);
+                            window.setTimeout(() => setCopiedAutoDecl(false), 1800);
+                          } catch {}
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded whitespace-nowrap"
+                      >
+                        {copiedAutoDecl ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedAutoDecl ? 'Copiado' : 'Copiar'}</span>
+                      </button>
+                      <a
+                        href={buildAutoDeclarationWhatsAppUrl(
+                          claim.clientPhone || claim.whatsappPhone,
+                          currentDeclText
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded whitespace-nowrap"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>WhatsApp</span>
+                      </a>
+                      {!editingAutoDecl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAutoDeclSelectedProfileId(matchedAutoProf.id);
+                            setAutoDeclDraftText(currentDeclText);
+                            setEditingAutoDecl(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Editar</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {editingAutoDecl ? (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={autoDeclSelectedProfileId || matchedAutoProf.id}
+                          onChange={(e) => {
+                            const nextProf = resolvedAutoProfiles.find(
+                              (p) => p.id === e.target.value
+                            );
+                            if (nextProf) {
+                              setAutoDeclSelectedProfileId(nextProf.id);
+                              setAutoDeclDraftText(
+                                renderAutoDeclarationText(nextProf, {
+                                  clientName: claim.clientName,
+                                  clientDocumentId: claim.clientDocumentId,
+                                  occurrenceDate: claim.occurrenceDate,
+                                  occurrenceTime: claim.occurrenceTime,
+                                  occurrenceLocation: claim.occurrenceLocation,
+                                  occurrenceCity: claim.occurrenceCity,
+                                  vehicleModel: claim.vehicleModel,
+                                  vehiclePlate: claim.vehiclePlate,
+                                  occurrenceDescription: claim.occurrenceDescription,
+                                  identifiedDamages: claim.identifiedDamages,
+                                  autoInvolvement: claim.autoInvolvement,
+                                  thirdParties: claim.thirdParties,
+                                  thirdPartyInfo: claim.thirdPartyInfo,
+                                  driverInfo: claim.driverInfo,
+                                  policyNumber: claim.policyNumber,
+                                  insurer: claim.insurer,
+                                })
+                              );
+                            }
+                          }}
+                          className="flex-1 min-w-[200px] px-2.5 py-1.5 text-xs border border-slate-200 rounded bg-white text-slate-800"
+                        >
+                          {resolvedAutoProfiles.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              Aplicar perfil: {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <textarea
+                        rows={11}
+                        value={autoDeclDraftText}
+                        onChange={(e) => setAutoDeclDraftText(e.target.value)}
+                        className="w-full p-3 text-xs leading-relaxed border border-slate-200 rounded bg-white text-slate-800 font-sans"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingAutoDecl(false)}
+                          className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const usedProf =
+                              resolvedAutoProfiles.find(
+                                (p) => p.id === autoDeclSelectedProfileId
+                              ) ?? matchedAutoProf;
+                            onUpdateClaim({
+                              ...claim,
+                              autoDeclaration: {
+                                profileId: usedProf.id,
+                                profileName: usedProf.name,
+                                mode: 'manual',
+                                renderedText: autoDeclDraftText,
+                                includeInEmail: claim.autoDeclaration?.includeInEmail ?? true,
+                                updatedAt: new Date().toISOString(),
+                              },
+                            });
+                            setEditingAutoDecl(false);
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>Salvar Declaração</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700 bg-slate-50 border border-slate-200/80 rounded p-3">
+                      {currentDeclText}
+                    </pre>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Official Insurer PDF Forms */}
             <div className="p-4 bg-white border border-slate-200 rounded-md space-y-2.5">
@@ -1243,6 +1727,43 @@ export function ClaimDetailDrawer({
                 </div>
               )}
 
+              {/* Saved Policy PDF row in Acompanhamento */}
+              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-slate-900 truncate">
+                    Apólice do Segurado (anexada no .eml)
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {claim.policyDocument?.name
+                      ? claim.policyDocument.name
+                      : 'Nenhuma apólice salva ainda para este sinistro.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {claim.policyDocument?.fileId && (
+                    <button
+                      type="button"
+                      disabled={policyDocBusy}
+                      onClick={() => void handleDownloadClaimPolicy()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{policyDocBusy ? 'Baixando...' : 'Baixar Apólice'}</span>
+                    </button>
+                  )}
+                  <label className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 cursor-pointer whitespace-nowrap shrink-0">
+                    <input
+                      type="file"
+                      accept="application/pdf"
+                      onChange={handleAttachClaimPolicyFile}
+                      className="hidden"
+                    />
+                    <FileUp className="w-3.5 h-3.5" />
+                    <span>{claim.policyDocument?.fileId ? 'Trocar PDF' : 'Anexar Apólice PDF'}</span>
+                  </label>
+                </div>
+              </div>
+
               {pdfError && (
                 <div className="p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-800 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -1251,266 +1772,312 @@ export function ClaimDetailDrawer({
               )}
             </div>
 
-            {/* Drive Path & Direct Google Drive Dossier Sync */}
-            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
-                    <FolderTree className="w-3.5 h-3.5 text-blue-700" />
-                    <span>Caminho da Pasta (Google Drive)</span>
-                  </div>
-                  <p className="text-xs font-mono text-slate-900 truncate mt-0.5">
-                    {claim.driveFolderPath}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCopyFolder}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 shrink-0 whitespace-nowrap"
-                >
-                  {copiedFolder ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-700" />
-                      <span>Copiado</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copiar</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {claim.driveFiles && claim.driveFiles.length > 0 && (
-                <div className="pt-2 border-t border-slate-200 space-y-1.5">
-                  <span className="block text-[11px] font-semibold text-slate-600">
-                    Arquivos salvos no Google Drive ({claim.driveFiles.length})
-                  </span>
-                  <div className="space-y-1">
-                    {claim.driveFiles.map((file) => (
-                      <div
-                        key={file.id}
-                        className="flex items-center justify-between gap-2 text-xs bg-white px-2.5 py-1.5 rounded border border-slate-200"
-                      >
-                        <span className="truncate text-slate-800">{file.name}</span>
-                        {file.webViewLink && (
-                          <a
-                            href={file.webViewLink}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-900 font-medium shrink-0 whitespace-nowrap"
-                          >
-                            <span>Abrir</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {driveFeedback && (
-                <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
-                  {driveFeedback}
-                </p>
-              )}
-
-              {!confirmDriveSave ? (
-                <div className="flex items-center justify-between gap-3 pt-1">
-                  <span className="text-[11px] text-slate-500">
-                    Cria as pastas no Drive e envia checklist + formulários PDF preenchidos.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDriveSave(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded-md hover:bg-slate-100 whitespace-nowrap shrink-0"
-                  >
-                    <HardDrive className="w-3.5 h-3.5 text-blue-700" />
-                    <span>Salvar Dossiê no Drive</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="p-3 bg-white border border-blue-200 rounded-md space-y-2">
-                  <p className="text-xs text-slate-800">
-                    Confirmar criação da pasta{' '}
-                    <strong className="font-mono">{claim.driveFolderPath}</strong> no Google Drive
-                    e upload de <strong>checklist.txt</strong>
-                    {matchingTemplates.length > 0
-                      ? ` + ${matchingTemplates.length} formulário(s) oficial(is) preenchido(s)`
-                      : ''}
-                    ?
-                  </p>
-                  <div className="flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      disabled={driveSaving}
-                      onClick={() => setConfirmDriveSave(false)}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded hover:bg-slate-200"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={driveSaving}
-                      onClick={handleConfirmSaveToDrive}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <HardDrive className="w-3.5 h-3.5" />
-                      <span>{driveSaving ? 'Salvando no Drive...' : 'Confirmar Upload'}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {claim.emailSentAt && (
-              <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-4 gap-y-1">
-                <span className="inline-flex items-center gap-1.5">
-                  <Mail className="w-3.5 h-3.5 text-slate-500" />
-                  <span>
-                    E-mail enviado em <strong>{formatDateTimeBR(claim.emailSentAt)}</strong>
-                  </span>
-                </span>
-                {claim.workshopNotified && (
-                  <span className="inline-flex items-center gap-1.5">
-                    <Wrench className="w-3.5 h-3.5 text-slate-500" />
-                    <span>
-                      Oficina avisada: <strong>{claim.workshopNotified.shopName}</strong>
+            {(claim.emailSentAt ||
+              claim.insuredWorkshop ||
+              (claim.thirdParties && claim.thirdParties.some((tp) => tp.workshop?.shopName)) ||
+              (claim.workshopsNotified && claim.workshopsNotified.length > 0) ||
+              claim.workshopNotified) && (
+              <div className="text-xs text-slate-600 space-y-1.5">
+                {claim.emailSentAt && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-slate-500" />
+                      <span>
+                        E-mail enviado em <strong>{formatDateTimeBR(claim.emailSentAt)}</strong>
+                      </span>
                     </span>
-                  </span>
+                  </div>
                 )}
+
+                {claim.policyType === 'Auto' &&
+                  (claim.insuredWorkshop ||
+                    claim.thirdParties?.some((tp) => tp.workshop?.shopName) ||
+                    (claim.workshopsNotified && claim.workshopsNotified.length > 0) ||
+                    claim.workshopNotified) && (
+                    <div className="flex flex-col gap-1 pt-1 border-t border-slate-200/70">
+                      {claim.insuredWorkshop && (
+                        <span className="inline-flex items-center gap-1.5">
+                          <Wrench className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span>
+                            Oficina indicada (Segurado):{' '}
+                            <strong className="text-slate-900">
+                              {claim.insuredWorkshop.shopName}
+                            </strong>
+                            {claim.insuredWorkshop.phone ? ` · ${claim.insuredWorkshop.phone}` : ''}
+                          </span>
+                        </span>
+                      )}
+                      {normalizeThirdPartiesList(claim.thirdParties, claim.thirdPartyInfo).map(
+                        (tp, idx, arr) =>
+                          tp.workshop?.shopName ? (
+                            <span
+                              key={tp.id ?? `tp-w-${idx}`}
+                              className="inline-flex items-center gap-1.5"
+                            >
+                              <Wrench className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span>
+                                Oficina indicada (
+                                {arr.length > 1 ? `Terceiro ${idx + 1}` : 'Terceiro'}
+                                {tp.vehiclePlate ? ` · ${tp.vehiclePlate}` : ''}):{' '}
+                                <strong className="text-slate-900">{tp.workshop.shopName}</strong>
+                                {tp.workshop.phone ? ` · ${tp.workshop.phone}` : ''}
+                              </span>
+                            </span>
+                          ) : null
+                      )}
+                      {claim.workshopsNotified && claim.workshopsNotified.length > 0 ? (
+                        <span className="text-[11px] text-slate-500">
+                          Oficinas avisadas:{' '}
+                          {claim.workshopsNotified
+                            .map((w) =>
+                              w.targets && w.targets.length > 0
+                                ? `${w.shopName} (${w.targets.join(', ')})`
+                                : w.shopName
+                            )
+                            .join(' · ')}
+                        </span>
+                      ) : claim.workshopNotified ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <Wrench className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span>
+                            Oficina avisada:{' '}
+                            <strong className="text-slate-900">
+                              {claim.workshopNotified.shopName}
+                            </strong>
+                          </span>
+                        </span>
+                      ) : null}
+                    </div>
+                  )}
               </div>
             )}
           </div>
 
-          {/* Interactive Checklist */}
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-sm font-semibold text-slate-900">Checklist de Documentos</h3>
-              <span className="text-xs font-mono text-slate-500 tabular-nums">
-                {claim.checklist.filter((i) => i.received).length}/{claim.checklist.length}{' '}
-                concluídos
-              </span>
-            </div>
-            <div className="border border-slate-200 rounded-md divide-y divide-slate-200 bg-white">
-              {claim.checklist.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleToggleChecklistItem(item.id)}
-                  className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs hover:bg-slate-50 transition-colors"
-                >
-                  {item.received ? (
-                    <CheckSquare className="w-4 h-4 text-emerald-700 shrink-0" />
-                  ) : (
-                    <Square className="w-4 h-4 text-slate-400 shrink-0" />
-                  )}
-                  <span className={item.received ? 'line-through text-slate-400' : 'text-slate-800'}>
-                    {item.label}
+          {/* Unified Interactive Checklist (synced with Checklist Obrigatório) */}
+          <ClaimChecklistSection
+            claim={claim}
+            rules={rules}
+            allClaims={allClaims}
+            policyTypes={policyTypes}
+            onUpdateClaim={onUpdateClaim}
+            onSaveRules={onSaveRules}
+            onNotify={onNotify}
+          />
+
+          {/* Auto Workshops & Multiple Third-Parties Editable Section */}
+          {claim.policyType === 'Auto' && (() => {
+            const safeList = editThirdParties.length > 0 ? editThirdParties : [{ id: 'tp-1' }];
+            const safeIdx = Math.min(activeEditTpIdx, safeList.length - 1);
+            const activeTp = safeList[safeIdx] ?? { id: 'tp-1' };
+
+            const updateActiveTp = (patch: Partial<ThirdPartyInfo>) => {
+              setEditThirdParties(
+                safeList.map((tp, idx) => (idx === safeIdx ? { ...tp, ...patch } : tp))
+              );
+            };
+
+            const addThirdParty = () => {
+              const next = [...safeList, { id: `tp-${Date.now()}-${safeList.length + 1}` }];
+              setEditThirdParties(next);
+              setActiveEditTpIdx(next.length - 1);
+            };
+
+            const removeThirdParty = (idxToRemove: number) => {
+              if (safeList.length <= 1) return;
+              const next = safeList.filter((_, idx) => idx !== idxToRemove);
+              setEditThirdParties(next);
+              if (activeEditTpIdx >= next.length) {
+                setActiveEditTpIdx(next.length - 1);
+              } else if (activeEditTpIdx > idxToRemove) {
+                setActiveEditTpIdx(activeEditTpIdx - 1);
+              }
+            };
+
+            return (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Car className="w-4 h-4 text-slate-700" />
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Automóvel — Oficinas e Terceiros
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded">
+                    {(
+                      [
+                        ['segurado', 'Segurado'],
+                        ['terceiro', 'Terceiro'],
+                        ['segurado_e_terceiro', 'Ambos'],
+                      ] as Array<[AutoInvolvement, string]>
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => setTpInvolvement(val)}
+                        className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors whitespace-nowrap ${
+                          tpInvolvement === val
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Insured Workshop */}
+                {tpInvolvement !== 'terceiro' && (
+                  <WorkshopSelectorField
+                    label="Oficina Indicada (Segurado)"
+                    value={editInsuredWorkshop}
+                    onChange={setEditInsuredWorkshop}
+                    repairShops={repairShops}
+                    insurer={claim.insurer}
+                    onQuickCreateShop={onQuickCreateShop}
+                    compact
+                  />
+                )}
+
+                {tpInvolvement !== 'segurado' && (
+                  <div className="space-y-2.5 pt-2.5 border-t border-slate-200/80">
+                    {/* Compact Tabs for Multiple Third Parties */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 overflow-x-auto">
+                        {safeList.map((tp, idx) => {
+                          const isActive = idx === safeIdx;
+                          const plateShort = tp.vehiclePlate?.trim().toUpperCase();
+                          const tabLabel = plateShort
+                            ? `Terceiro ${idx + 1} · ${plateShort}`
+                            : `Terceiro ${idx + 1}`;
+                          return (
+                            <div
+                              key={tp.id ?? `drawer-tp-${idx}`}
+                              className={`inline-flex items-center rounded border transition shrink-0 ${
+                                isActive
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setActiveEditTpIdx(idx)}
+                                className="px-2 py-1 text-[11px] font-medium whitespace-nowrap"
+                              >
+                                {tabLabel}
+                              </button>
+                              {safeList.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => removeThirdParty(idx)}
+                                  title={`Remover Terceiro ${idx + 1}`}
+                                  className={`pr-1.5 pl-0.5 py-1 transition ${
+                                    isActive
+                                      ? 'text-slate-300 hover:text-white'
+                                      : 'text-slate-400 hover:text-red-600'
+                                  }`}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={addThirdParty}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-700 hover:text-blue-800 hover:bg-blue-50 rounded transition whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Novo</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        value={activeTp.name ?? ''}
+                        onChange={(e) => updateActiveTp({ name: e.target.value })}
+                        placeholder="Nome do terceiro"
+                        className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-900"
+                      />
+                      <input
+                        type="text"
+                        value={activeTp.documentId ?? ''}
+                        onChange={(e) => updateActiveTp({ documentId: e.target.value })}
+                        placeholder="CPF / CNPJ do terceiro"
+                        className="px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900"
+                      />
+                      <input
+                        type="text"
+                        value={activeTp.phone ?? ''}
+                        onChange={(e) => updateActiveTp({ phone: e.target.value })}
+                        placeholder="WhatsApp / Telefone do terceiro"
+                        className="px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900"
+                      />
+                      <input
+                        type="text"
+                        value={activeTp.vehiclePlate ?? ''}
+                        onChange={(e) =>
+                          updateActiveTp({ vehiclePlate: e.target.value.toUpperCase() })
+                        }
+                        placeholder="Placa do veículo do terceiro"
+                        className="px-2.5 py-1.5 text-xs font-mono tabular-nums uppercase bg-white border border-slate-200 rounded text-slate-900"
+                      />
+                      <input
+                        type="text"
+                        value={activeTp.vehicleModel ?? ''}
+                        onChange={(e) => updateActiveTp({ vehicleModel: e.target.value })}
+                        placeholder="Veículo / modelo / cor"
+                        className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-900"
+                      />
+                      <div className="sm:col-span-2">
+                        <WorkshopSelectorField
+                          label={
+                            safeList.length > 1
+                              ? `Oficina Indicada (Terceiro ${safeIdx + 1})`
+                              : 'Oficina Indicada (Terceiro)'
+                          }
+                          value={activeTp.workshop}
+                          onChange={(workshop) => updateActiveTp({ workshop })}
+                          repairShops={repairShops}
+                          insurer={claim.insurer}
+                          onQuickCreateShop={onQuickCreateShop}
+                          sameAsWorkshop={
+                            tpInvolvement !== 'terceiro' ? editInsuredWorkshop : undefined
+                          }
+                          compact
+                        />
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={activeTp.notes ?? ''}
+                        onChange={(e) => updateActiveTp({ notes: e.target.value })}
+                        placeholder="Descrição / observações sobre o terceiro..."
+                        className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-900"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-emerald-700 font-medium">
+                    {tpSavedFeedback ? 'Dados de oficinas e terceiros salvos.' : ''}
                   </span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Auto Third-Party Editable Section */}
-          {claim.policyType === 'Auto' && (
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-md space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Car className="w-4 h-4 text-slate-700" />
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    Automóvel — Segurado e Terceiro (Editável)
-                  </h3>
-                </div>
-                <div className="flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded">
-                  {(
-                    [
-                      ['segurado', 'Segurado'],
-                      ['terceiro', 'Terceiro'],
-                      ['segurado_e_terceiro', 'Ambos'],
-                    ] as Array<[AutoInvolvement, string]>
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setTpInvolvement(val)}
-                      className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors ${
-                        tpInvolvement === val
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                  <button
+                    type="button"
+                    onClick={handleSaveThirdPartyAuto}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>Salvar Dados Auto</span>
+                  </button>
                 </div>
               </div>
-
-              {tpInvolvement !== 'segurado' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <input
-                    type="text"
-                    value={tpName}
-                    onChange={(e) => setTpName(e.target.value)}
-                    placeholder="Nome do terceiro"
-                    className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-900"
-                  />
-                  <input
-                    type="text"
-                    value={tpDoc}
-                    onChange={(e) => setTpDoc(e.target.value)}
-                    placeholder="CPF / CNPJ do terceiro"
-                    className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded text-slate-900"
-                  />
-                  <input
-                    type="text"
-                    value={tpPhone}
-                    onChange={(e) => setTpPhone(e.target.value)}
-                    placeholder="WhatsApp / Telefone do terceiro"
-                    className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded text-slate-900"
-                  />
-                  <input
-                    type="text"
-                    value={tpPlate}
-                    onChange={(e) => setTpPlate(e.target.value.toUpperCase())}
-                    placeholder="Placa do veículo do terceiro"
-                    className="px-2.5 py-1.5 text-xs font-mono uppercase bg-white border border-slate-200 rounded text-slate-900"
-                  />
-                  <input
-                    type="text"
-                    value={tpVehicle}
-                    onChange={(e) => setTpVehicle(e.target.value)}
-                    placeholder="Veículo / modelo / cor"
-                    className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-900"
-                  />
-                  <textarea
-                    rows={2}
-                    value={tpNotes}
-                    onChange={(e) => setTpNotes(e.target.value)}
-                    placeholder="Descrição / observações sobre o terceiro..."
-                    className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded text-slate-900"
-                  />
-                </div>
-              )}
-
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-emerald-700 font-medium">
-                  {tpSavedFeedback ? 'Dados de terceiro salvos.' : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleSaveThirdPartyAuto}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded hover:bg-slate-100 whitespace-nowrap"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>Salvar Dados Auto/Terceiro</span>
-                </button>
-              </div>
-            </div>
-          )}
+            );
+          })()}
             </>
           )}
 
@@ -1734,6 +2301,7 @@ export function ClaimDetailDrawer({
             <ClaimEmailsTab
               claim={claim}
               rules={rules}
+              emlConfig={resolvedEmlConfig}
               workspaceUserEmail={workspaceUserEmail}
               workspaceToken={workspaceToken}
               outlookSession={outlookSession}
@@ -1790,6 +2358,7 @@ export function ClaimDetailDrawer({
             <ClaimWorkflowTab
               claim={claim}
               config={workflowConfig}
+              policyTypes={policyTypes}
               onUpdateClaim={onUpdateClaim}
               onOpenWorkflowSettings={onOpenWorkflowSettings}
               onDownloadClaimEml={() => handleDownloadClaimEml(claim)}
@@ -1817,6 +2386,7 @@ export function ClaimDetailDrawer({
           >
             Fechar
           </button>
+        </div>
         </div>
       </div>
     </div>

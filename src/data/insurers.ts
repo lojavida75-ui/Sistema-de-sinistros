@@ -8,6 +8,8 @@ export interface InsurerCatalogItem {
   defaultEmail: string;
   typicalTypes: PolicyType[];
   accentBg: string;
+  cnpj?: string;
+  productsSummary?: string;
 }
 
 export const DEFAULT_CLAIM_OPENING_EMAIL = 'avisodesinistro@santiniseguros.com.br';
@@ -20,6 +22,18 @@ export const DILAMAR_INSURERS: InsurerCatalogItem[] = [
   { id: 'ins-hdi', name: 'HDI Seguros', shortCode: 'HDI', category: 'Seguradora', defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL, typicalTypes: ['Auto', 'Residencial', 'Empresarial'], accentBg: '#15803D' },
   { id: 'ins-mapfre', name: 'Mapfre', shortCode: 'MAP', category: 'Seguradora', defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL, typicalTypes: ['Auto', 'Residencial', 'Empresarial', 'Vida'], accentBg: '#DC2626' },
   { id: 'ins-allianz', name: 'Allianz', shortCode: 'ALZ', category: 'Seguradora', defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL, typicalTypes: ['Auto', 'Residencial', 'Empresarial'], accentBg: '#1D4ED8' },
+  {
+    id: 'ins-allseg',
+    name: 'Allseg Seguradora',
+    shortCode: 'ALL',
+    category: 'Seguradora',
+    defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL,
+    typicalTypes: ['Auto', 'Residencial', 'Empresarial', 'Vida'],
+    accentBg: '#0F4C81',
+    cnpj: '67.865.360/0001-27',
+    productsSummary:
+      'Vida e AP, Auto, Residencial, Empresarial, Seguro Garantia (Contratual/Judicial), Fiança Locatícia, RCO/RC Profissional, RETA Drone, Prestamista e Viagem',
+  },
   { id: 'ins-zurich', name: 'Zurich', shortCode: 'ZUR', category: 'Seguradora', defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL, typicalTypes: ['Auto', 'Residencial', 'Empresarial', 'Vida'], accentBg: '#1E40AF' },
   { id: 'ins-suhai', name: 'Suhai Seguradora', shortCode: 'SUH', category: 'Seguradora', defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL, typicalTypes: ['Auto'], accentBg: '#0F766E' },
   { id: 'ins-sancor', name: 'Sancor Seguros', shortCode: 'SAN', category: 'Seguradora', defaultEmail: DEFAULT_CLAIM_OPENING_EMAIL, typicalTypes: ['Auto', 'Residencial', 'Empresarial', 'Vida'], accentBg: '#4338CA' },

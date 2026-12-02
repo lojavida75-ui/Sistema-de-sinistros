@@ -11,6 +11,7 @@ import {
   Link2,
   MessageSquareText,
   Plus,
+  RotateCcw,
   Search,
   Settings2,
   Trash2,
@@ -22,7 +23,6 @@ import { ALL_INSURER_NAMES } from '../data/insurers';
 import {
   COVERAGES_BY_TYPE,
   OCCURRENCE_TYPES,
-  POLICY_TYPES,
   PRELIMINARY_CLAIM_STATUSES,
   WHATSAPP_CONTACT_RELATIONS,
   type AutoInvolvement,
@@ -33,14 +33,21 @@ import {
   type InsurerRule,
   type LinkedWhatsAppContact,
   type PolicyType,
+  type PolicyTypeDefinition,
   type PreliminaryClaimStatus,
   type ThirdPartyInfo,
   type WhatsAppIntakeDraft,
 } from '../types/claims';
 import {
+  getClaimDisplayCoverage,
+  hasNarrowedCoverageDisplay,
+} from '../utils/coverageDisplay';
+import {
   buildDriveFolderPath,
   formatDateBR,
   generateProtocol,
+  getAllPolicyTypeNames,
+  getDefaultCoveragesForPolicyType,
 } from '../utils/storage';
 import {
   buildWhatsAppWebSendUrl,
@@ -54,7 +61,71 @@ import {
   phonesMatch,
   suggestPreliminaryStatus,
 } from '../utils/flowIntakeEngine';
+import {
+  buildClientRecordFromInput,
+  findClientByCpfCnpj,
+  findClientMatchesByQuery,
+  findExactClientByName,
+  isValidRegisterableClientName,
+  pickBestClientPolicy,
+  type MergeClientOptions,
+} from '../utils/clientRegistry';
 import type { OpenClaimPrefill } from './OpenClaimModal';
+import {
+  areChecklistLabelsEqual,
+  DEFAULT_FALLBACK_CHECKLIST,
+  LEGACY_FLOW_GENERIC_CHECKLIST,
+  resolveChecklistForContext,
+} from '../utils/checklistLearning';
+import {
+  clearFlowIntakeDraft,
+  hasMeaningfulFlowDraft,
+  loadFlowIntakeDraft,
+  saveFlowIntakeDraft,
+  type FlowIntakeModalDraft,
+} from '../utils/claimDraftStorage';
+
+function resolveFlowCoverageForParams(
+  pType: PolicyType,
+  occType: string,
+  involvement: AutoInvolvement,
+  policyTypesList?: PolicyTypeDefinition[]
+): string {
+  const normType = normalizeSearchText(occType);
+  if (pType === 'Auto') {
+    if (involvement === 'terceiro' || normType.includes('terceir')) {
+      return 'Terceiros (RCF-V)';
+    }
+    if (normType.includes('vidro')) return 'Vidros / Faróis / Retrovisores';
+    if (normType.includes('roubo') || normType.includes('furto')) return 'Roubo / Furto';
+    if (normType.includes('guincho') || normType.includes('assist')) {
+      return 'Assistência 24h / Guincho';
+    }
+    return COVERAGES_BY_TYPE.Auto[0];
+  }
+  if (pType === 'Residencial') {
+    if (normType.includes('eletric')) return 'Danos Elétricos';
+    if (normType.includes('granizo') || normType.includes('vendaval') || normType.includes('alag')) {
+      return 'Vendaval, Furacão, Ciclone, Tornado e Granizo';
+    }
+    if (normType.includes('incendio')) return 'Incêndio, Explosão e Queda de Raio';
+    if (normType.includes('vazamento') || normType.includes('tubul')) {
+      return 'Rompimento de Tubulação';
+    }
+    if (normType.includes('roubo') || normType.includes('subtr')) return 'Subtração de Bens';
+    return COVERAGES_BY_TYPE.Residencial[0];
+  }
+  if (pType === 'Empresarial') {
+    if (normType.includes('eletric')) return 'Danos Elétricos';
+    if (normType.includes('incendio')) return 'Incêndio / Conteúdo';
+    return COVERAGES_BY_TYPE.Empresarial[0];
+  }
+  if (pType === 'Vida') {
+    return COVERAGES_BY_TYPE.Vida[0];
+  }
+  const customCoverages = getDefaultCoveragesForPolicyType(pType, policyTypesList);
+  return customCoverages[0] ?? 'Outra cobertura';
+}
 
 interface FlowIntakeModalProps {
   isOpen: boolean;
@@ -62,6 +133,7 @@ interface FlowIntakeModalProps {
   clients: ClientRecord[];
   claims: ClaimRecord[];
   rules: InsurerRule[];
+  policyTypes?: PolicyTypeDefinition[];
   flowQuestionsConfig: FlowQuestionsConfig;
   onClose: () => void;
   onSavePreliminaryClaim: (
@@ -69,6 +141,10 @@ interface FlowIntakeModalProps {
     newClient?: ClientRecord,
     options?: { autoSave?: boolean; keepModalOpen?: boolean }
   ) => void;
+  onUpsertClient?: (
+    client: ClientRecord,
+    options?: MergeClientOptions & { forceNew?: boolean }
+  ) => ClientRecord;
   onDiscardAutoSavedClaim?: (claimId: string) => void;
   onLinkToExistingClaim: (
     claimId: string,
@@ -92,15 +168,18 @@ export function FlowIntakeModal({
   clients,
   claims,
   rules,
+  policyTypes,
   flowQuestionsConfig,
   onClose,
   onSavePreliminaryClaim,
+  onUpsertClient,
   onDiscardAutoSavedClaim,
   onLinkToExistingClaim,
   onOpenFullClaimScreen,
   onOpenFlowQuestionsSettings,
   onNotify,
 }: FlowIntakeModalProps) {
+  const policyTypeOptions = useMemo(() => getAllPolicyTypeNames(policyTypes), [policyTypes]);
   const todayYMD = new Date().toISOString().slice(0, 10);
   const yesterdayYMD = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
 
@@ -123,6 +202,11 @@ export function FlowIntakeModal({
   const [newClientDoc, setNewClientDoc] = useState('');
   const [newClientPhone, setNewClientPhone] = useState('');
   const [newClientEmail, setNewClientEmail] = useState('');
+  const [insuredDropdownOpen, setInsuredDropdownOpen] = useState(false);
+  const [insuredHighlightIdx, setInsuredHighlightIdx] = useState(0);
+  const insuredDropdownNavigatedRef = useRef(false);
+  const pickedInsuredFromDropdownRef = useRef(false);
+  const [clientAutoStatusNote, setClientAutoStatusNote] = useState<string | null>(null);
 
   // Core 5 essential fields
   const [insurer, setInsurer] = useState('');
@@ -167,6 +251,13 @@ export function FlowIntakeModal({
   const [autoSavedClaim, setAutoSavedClaim] = useState<ClaimRecord | null>(null);
   const [pausedAutoSaveForDuplicate, setPausedAutoSaveForDuplicate] = useState(false);
 
+  // Local form draft persistence (saves everything filled if modal is closed before saving)
+  const [isFlowDraftHydrated, setIsFlowDraftHydrated] = useState(false);
+  const [hasSavedFlowDraft, setHasSavedFlowDraft] = useState(false);
+  const [flowDraftRestored, setFlowDraftRestored] = useState(false);
+  const [flowDraftResetNonce, setFlowDraftResetNonce] = useState(0);
+  const skipFlowDraftNextHydrateRef = useRef(false);
+
   // Latest props refs so hydration never resets user edits when claims update after auto-save
   const claimsRef = useRef(claims);
   claimsRef.current = claims;
@@ -184,6 +275,7 @@ export function FlowIntakeModal({
   useEffect(() => {
     if (!isOpen) {
       hydratedSessionKeyRef.current = null;
+      setIsFlowDraftHydrated(false);
       return;
     }
 
@@ -194,6 +286,7 @@ export function FlowIntakeModal({
       capturedAt: draft?.capturedAt ?? '',
       fromWhatsApp: Boolean(draft?.fromWhatsApp),
       summaryHint: draft?.summaryHint ?? '',
+      resetNonce: flowDraftResetNonce,
     });
     if (hydratedSessionKeyRef.current === sessionKey) return;
     hydratedSessionKeyRef.current = sessionKey;
@@ -206,6 +299,86 @@ export function FlowIntakeModal({
     const alias = (draft?.alias ?? '').trim();
     const phone = (draft?.phone ?? '').trim();
     const messages = Array.isArray(draft?.messages) ? draft.messages : [];
+    const hasIncomingDraftPayload = Boolean(
+      draft?.fromWhatsApp ||
+        alias ||
+        phone ||
+        messages.length > 0 ||
+        draft?.summaryHint ||
+        draft?.insurerHint ||
+        draft?.occurrenceDateHint ||
+        draft?.occurrenceTypeHint
+    );
+
+    const skipSavedDraft = skipFlowDraftNextHydrateRef.current;
+    skipFlowDraftNextHydrateRef.current = false;
+
+    const savedLocalDraft =
+      !skipSavedDraft && !hasIncomingDraftPayload ? loadFlowIntakeDraft() : null;
+
+    if (savedLocalDraft) {
+      setWhatsappAlias(savedLocalDraft.whatsappAlias ?? '');
+      setWhatsappPhone(savedLocalDraft.whatsappPhone ?? '');
+      setContactRelation(savedLocalDraft.contactRelation || 'Próprio segurado');
+      setCustomRelation(savedLocalDraft.customRelation ?? '');
+      setCapturedMessages(
+        Array.isArray(savedLocalDraft.capturedMessages) ? savedLocalDraft.capturedMessages : []
+      );
+      setPasteBoxOpen(Boolean(savedLocalDraft.pasteBoxOpen));
+      setPasteText(savedLocalDraft.pasteText ?? '');
+      setSelectedClientId(savedLocalDraft.selectedClientId ?? '');
+      setClientSearch('');
+      setInsuredName(savedLocalDraft.insuredName ?? '');
+      setInsuredLinkStatus(
+        savedLocalDraft.insuredLinkStatus === 'confirmado' ? 'confirmado' : 'pendente'
+      );
+      setMatchedVia(savedLocalDraft.matchedVia ?? null);
+      setShowNewClientInline(Boolean(savedLocalDraft.showNewClientInline));
+      setNewClientDoc(savedLocalDraft.newClientDoc ?? '');
+      setNewClientPhone(savedLocalDraft.newClientPhone ?? '');
+      setNewClientEmail(savedLocalDraft.newClientEmail ?? '');
+      setInsurer(savedLocalDraft.insurer ?? '');
+      setPolicyType(savedLocalDraft.policyType || 'Auto');
+      setPolicyNumber(savedLocalDraft.policyNumber ?? '');
+      setVigenciaStart(savedLocalDraft.vigenciaStart ?? '');
+      setVigenciaEnd(savedLocalDraft.vigenciaEnd ?? '');
+      setVehiclePlate(savedLocalDraft.vehiclePlate ?? '');
+      setBoletoStatus(savedLocalDraft.boletoStatus ?? 'Não localizado');
+      setOccurrenceDate(savedLocalDraft.occurrenceDate ?? '');
+      setOccurrenceType(savedLocalDraft.occurrenceType ?? '');
+      setSummary(savedLocalDraft.summary ?? '');
+      setDetectedFlags(
+        savedLocalDraft.detectedFlags ?? {
+          insurer: false,
+          occurrenceDate: false,
+          occurrenceType: false,
+          vehiclePlate: false,
+          summary: false,
+        }
+      );
+      setAutoInvolvement(savedLocalDraft.autoInvolvement ?? 'segurado');
+      setThirdPartyName(savedLocalDraft.thirdPartyName ?? '');
+      setThirdPartyPhone(savedLocalDraft.thirdPartyPhone ?? '');
+      setThirdPartyVehicle(savedLocalDraft.thirdPartyVehicle ?? '');
+      setThirdPartyPlate(savedLocalDraft.thirdPartyPlate ?? '');
+      setThirdPartyNotes(savedLocalDraft.thirdPartyNotes ?? '');
+      setPreliminaryStatus(savedLocalDraft.preliminaryStatus ?? 'Abertura inicial');
+      setStatusManuallyEdited(Boolean(savedLocalDraft.statusManuallyEdited));
+      setCustomMessageOverride(savedLocalDraft.customMessageOverride ?? null);
+      setDismissedDuplicateAlert(false);
+      setCopiedMsg(false);
+      setShowLinkAutoBox(false);
+      setLinkAutoSearch('');
+      setAutoSavedClaim(null);
+      setPausedAutoSaveForDuplicate(false);
+      setHasSavedFlowDraft(true);
+      setFlowDraftRestored(true);
+      setIsFlowDraftHydrated(true);
+      return;
+    }
+
+    setHasSavedFlowDraft(false);
+    setFlowDraftRestored(false);
 
     setWhatsappAlias(alias);
     setWhatsappPhone(phone);
@@ -255,14 +428,14 @@ export function FlowIntakeModal({
       resolvedInsuredName = matchedClient.name;
       resolvedLinkStatus = 'confirmado';
       resolvedBoleto = matchedClient.boletoStatus;
-      const bestPolicy =
-        matchedClient.policies.find(
-          (p) =>
-            parsed.insurer &&
-            normalizeSearchText(p.insurer).includes(normalizeSearchText(parsed.insurer))
-        ) ||
-        matchedClient.policies.find((p) => p.type === parsed.suggestedPolicyType) ||
-        matchedClient.policies[0];
+      setNewClientDoc(matchedClient.documentId ?? '');
+      setNewClientPhone(matchedClient.phone || phone);
+      setNewClientEmail(matchedClient.email ?? '');
+      setClientAutoStatusNote(`Localizado automaticamente (${matchedClient.name}).`);
+      const bestPolicy = pickBestClientPolicy(matchedClient, {
+        insurer: parsed.insurer,
+        policyType: parsed.suggestedPolicyType,
+      });
 
       if (bestPolicy) {
         resolvedInsurer = draft?.insurerHint || parsed.insurer || bestPolicy.insurer;
@@ -274,8 +447,10 @@ export function FlowIntakeModal({
       }
     } else {
       setSelectedClientId('');
+      setClientAutoStatusNote(null);
     }
 
+    setInsuredDropdownOpen(false);
     setInsuredName(resolvedInsuredName);
     setInsuredLinkStatus(resolvedLinkStatus);
     setBoletoStatus(resolvedBoleto);
@@ -367,13 +542,21 @@ export function FlowIntakeModal({
           matchedClient?.name ||
           resolvedInsuredName.trim() ||
           (alias ? `${alias} (Vínculo pendente)` : 'Segurado a confirmar');
-        const matchedRule = currentRules.find(
-          (r) =>
-            normalizeSearchText(r.insurer) === normalizeSearchText(finalInsurer) &&
-            r.policyType === resolvedPolicyType
+        const defaultCoverage = resolveFlowCoverageForParams(
+          resolvedPolicyType,
+          resolvedOccType,
+          resolvedAutoInvolvement,
+          policyTypes
         );
-        const defaultCoverage =
-          resolvedOccType.trim() || COVERAGES_BY_TYPE[resolvedPolicyType]?.[0] || 'Outro';
+        const resolvedAutoChecklist = resolveChecklistForContext({
+          rules: currentRules,
+          previousClaims: currentClaims,
+          insurer: finalInsurer,
+          policyType: resolvedPolicyType,
+          coverage: defaultCoverage,
+          specificCoverage: resolvedOccType.trim() || defaultCoverage,
+        });
+        const matchedRule = resolvedAutoChecklist.matchedRule;
 
         const autoClaim: ClaimRecord = {
           id: `clm-${Date.now()}`,
@@ -429,13 +612,7 @@ export function FlowIntakeModal({
             resolvedPolicyType,
             resolvedOccType.trim() || defaultCoverage
           ),
-          checklist: (
-            matchedRule?.checklist ?? [
-              'Apólice / confirmação de dados do segurado',
-              'Fotos ou evidências da ocorrência',
-              'Documentos pessoais / BO (quando aplicável)',
-            ]
-          ).map((label, idx) => ({
+          checklist: resolvedAutoChecklist.items.map((label, idx) => ({
             id: `chk-${Date.now()}-${idx}`,
             label,
             received: false,
@@ -466,7 +643,8 @@ export function FlowIntakeModal({
         onSaveRef.current(autoClaim, undefined, { autoSave: true, keepModalOpen: true });
       }
     }
-  }, [isOpen, draft, todayYMD]);
+    setIsFlowDraftHydrated(true);
+  }, [isOpen, draft, todayYMD, flowDraftResetNonce]);
 
   const effectiveRelation =
     contactRelation === 'Outro' ? customRelation.trim() || 'Outro' : contactRelation;
@@ -477,17 +655,9 @@ export function FlowIntakeModal({
   );
 
   const filteredClients = useMemo(() => {
-    const q = normalizeSearchText(clientSearch);
-    if (!q) return clients.slice(0, 12);
-    return clients
-      .filter(
-        (c) =>
-          normalizeSearchText(c.name).includes(q) ||
-          c.phone.replace(/\D/g, '').includes(q.replace(/\D/g, '')) ||
-          normalizeSearchText(c.documentId).includes(q)
-      )
-      .slice(0, 12);
-  }, [clients, clientSearch]);
+    const query = clientSearch.trim() || insuredName;
+    return findClientMatchesByQuery(query, clients, 10);
+  }, [clients, clientSearch, insuredName]);
 
   const activeAutoClaims = useMemo(() => {
     const q = normalizeSearchText(linkAutoSearch);
@@ -549,6 +719,108 @@ export function FlowIntakeModal({
     }
   }, [draftEvalInput, statusManuallyEdited]);
 
+  // Continuous auto-save of manual Flow form fields so closing never loses work
+  useEffect(() => {
+    if (!isOpen || !isFlowDraftHydrated || autoSavedClaim) return;
+
+    const snapshot: FlowIntakeModalDraft = {
+      updatedAt: new Date().toISOString(),
+      whatsappAlias,
+      whatsappPhone,
+      contactRelation,
+      customRelation,
+      capturedMessages,
+      pasteBoxOpen,
+      pasteText,
+      selectedClientId,
+      insuredName,
+      insuredLinkStatus,
+      matchedVia,
+      showNewClientInline,
+      newClientDoc,
+      newClientPhone,
+      newClientEmail,
+      insurer,
+      policyType,
+      policyNumber,
+      vigenciaStart,
+      vigenciaEnd,
+      vehiclePlate,
+      boletoStatus,
+      occurrenceDate,
+      occurrenceType,
+      summary,
+      detectedFlags,
+      autoInvolvement,
+      thirdPartyName,
+      thirdPartyPhone,
+      thirdPartyVehicle,
+      thirdPartyPlate,
+      thirdPartyNotes,
+      preliminaryStatus,
+      statusManuallyEdited,
+      customMessageOverride,
+    };
+
+    if (hasMeaningfulFlowDraft(snapshot)) {
+      saveFlowIntakeDraft(snapshot);
+      setHasSavedFlowDraft(true);
+    } else {
+      clearFlowIntakeDraft();
+      setHasSavedFlowDraft(false);
+    }
+  }, [
+    isOpen,
+    isFlowDraftHydrated,
+    autoSavedClaim,
+    whatsappAlias,
+    whatsappPhone,
+    contactRelation,
+    customRelation,
+    capturedMessages,
+    pasteBoxOpen,
+    pasteText,
+    selectedClientId,
+    insuredName,
+    insuredLinkStatus,
+    matchedVia,
+    showNewClientInline,
+    newClientDoc,
+    newClientPhone,
+    newClientEmail,
+    insurer,
+    policyType,
+    policyNumber,
+    vigenciaStart,
+    vigenciaEnd,
+    vehiclePlate,
+    boletoStatus,
+    occurrenceDate,
+    occurrenceType,
+    summary,
+    detectedFlags,
+    autoInvolvement,
+    thirdPartyName,
+    thirdPartyPhone,
+    thirdPartyVehicle,
+    thirdPartyPlate,
+    thirdPartyNotes,
+    preliminaryStatus,
+    statusManuallyEdited,
+    customMessageOverride,
+  ]);
+
+  const handleClearFlowSavedDraft = () => {
+    clearFlowIntakeDraft();
+    skipFlowDraftNextHydrateRef.current = true;
+    hydratedSessionKeyRef.current = null;
+    setIsFlowDraftHydrated(false);
+    setHasSavedFlowDraft(false);
+    setFlowDraftRestored(false);
+    setFlowDraftResetNonce((n) => n + 1);
+    onNotify('Rascunho do Flow limpo.');
+  };
+
   // Real-time duplicate detection (excluding our own auto-saved card!)
   const duplicateCandidates = useMemo(() => {
     if (!isOpen) return [];
@@ -596,20 +868,26 @@ export function FlowIntakeModal({
 
   if (!isOpen) return null;
 
-  const handleSelectClient = (client: ClientRecord) => {
+  const handleSelectClient = (client: ClientRecord, notifyLabel = false) => {
     setSelectedClientId(client.id);
     setInsuredName(client.name);
     setInsuredLinkStatus('confirmado');
+    setMatchedVia('name');
     setBoletoStatus(client.boletoStatus);
+    setNewClientDoc(client.documentId ?? '');
+    setNewClientPhone(client.phone || whatsappPhone);
+    setNewClientEmail(client.email ?? '');
     setShowNewClientInline(false);
     setClientSearch('');
+    setInsuredDropdownOpen(false);
+    insuredDropdownNavigatedRef.current = false;
+    setClientAutoStatusNote(`Cliente localizado e preenchido automaticamente.`);
 
-    const matchingPolicy =
-      client.policies.find(
-        (p) => insurer && normalizeSearchText(p.insurer).includes(normalizeSearchText(insurer))
-      ) ||
-      client.policies.find((p) => p.type === policyType) ||
-      client.policies[0];
+    const matchingPolicy = pickBestClientPolicy(client, {
+      policyNumber,
+      insurer,
+      policyType,
+    });
 
     if (matchingPolicy) {
       if (!insurer) setInsurer(matchingPolicy.insurer);
@@ -619,6 +897,107 @@ export function FlowIntakeModal({
       setVigenciaEnd(matchingPolicy.vigenciaEnd);
       if (!vehiclePlate && matchingPolicy.plate) setVehiclePlate(matchingPolicy.plate);
     }
+
+    if (notifyLabel) {
+      onNotify(`Cliente "${client.name}" localizado e preenchido.`);
+    }
+  };
+
+  const resolveOrRegisterInsuredByName = (
+    rawName: string,
+    options?: { quiet?: boolean }
+  ): ClientRecord | null => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return null;
+
+    if (
+      selectedClient &&
+      normalizeSearchText(selectedClient.name) === normalizeSearchText(trimmed)
+    ) {
+      return selectedClient;
+    }
+
+    const existing =
+      findExactClientByName(trimmed, clientsRef.current) ??
+      findClientByCpfCnpj(trimmed, clientsRef.current);
+    if (existing) {
+      handleSelectClient(existing, !options?.quiet);
+      return existing;
+    }
+
+    if (!isValidRegisterableClientName(trimmed) || !onUpsertClient) return null;
+
+    const created = onUpsertClient(
+      buildClientRecordFromInput({
+        name: trimmed,
+        documentId: newClientDoc,
+        phone: newClientPhone || whatsappPhone,
+        email: newClientEmail,
+        boletoStatus,
+        policy: insurer.trim()
+          ? {
+              insurer: insurer.trim(),
+              policyNumber,
+              type: policyType,
+              vigenciaStart,
+              vigenciaEnd,
+              plate: vehiclePlate,
+            }
+          : undefined,
+      })
+    );
+    setSelectedClientId(created.id);
+    setInsuredName(created.name);
+    setInsuredLinkStatus('confirmado');
+    setMatchedVia('name');
+    setInsuredDropdownOpen(false);
+    setClientAutoStatusNote(`Cliente "${created.name}" cadastrado automaticamente.`);
+    if (!options?.quiet) {
+      onNotify(`Cliente "${created.name}" cadastrado automaticamente.`);
+    }
+    return created;
+  };
+
+  const syncLinkedClientProgressively = (
+    overrideClient?: ClientRecord | null
+  ): ClientRecord | undefined => {
+    const baseClient = overrideClient ?? selectedClient;
+    const resolvedName = (baseClient?.name || insuredName).trim();
+    if (!onUpsertClient || !isValidRegisterableClientName(resolvedName)) {
+      return baseClient ?? undefined;
+    }
+    return onUpsertClient(
+      buildClientRecordFromInput({
+        id: baseClient?.id,
+        name: resolvedName,
+        documentId: newClientDoc || baseClient?.documentId,
+        phone: newClientPhone || whatsappPhone || baseClient?.phone,
+        email: newClientEmail || baseClient?.email,
+        boletoStatus,
+        address: baseClient?.address,
+        bankAccount: baseClient?.bankAccount,
+        policy: insurer.trim()
+          ? {
+              insurer: insurer.trim(),
+              policyNumber,
+              type: policyType,
+              vigenciaStart,
+              vigenciaEnd,
+              plate: vehiclePlate,
+            }
+          : undefined,
+      }),
+      {
+        replaceDocumentOnConflict: Boolean(
+          baseClient && newClientDoc.trim() && newClientDoc.trim() !== baseClient.documentId
+        ),
+        replaceContactOnConflict: Boolean(
+          baseClient &&
+            ((newClientPhone.trim() && newClientPhone.trim() !== baseClient.phone) ||
+              (newClientEmail.trim() && newClientEmail.trim() !== baseClient.email))
+        ),
+      }
+    );
   };
 
   const handleApplyPastedText = () => {
@@ -661,38 +1040,8 @@ export function FlowIntakeModal({
     onNotify('Mensagens analisadas localmente e campos atualizados.');
   };
 
-  const resolveCoverageFromOccurrence = (): string => {
-    const normType = normalizeSearchText(occurrenceType);
-    if (policyType === 'Auto') {
-      if (autoInvolvement === 'terceiro' || normType.includes('terceir')) {
-        return 'Terceiros (RCF-V)';
-      }
-      if (normType.includes('vidro')) return 'Vidros / Faróis / Retrovisores';
-      if (normType.includes('roubo') || normType.includes('furto')) return 'Roubo / Furto';
-      if (normType.includes('guincho') || normType.includes('assist')) {
-        return 'Assistência 24h / Guincho';
-      }
-      return COVERAGES_BY_TYPE.Auto[0];
-    }
-    if (policyType === 'Residencial') {
-      if (normType.includes('eletric')) return 'Danos Elétricos';
-      if (normType.includes('granizo') || normType.includes('vendaval') || normType.includes('alag')) {
-        return 'Vendaval, Furacão, Ciclone, Tornado e Granizo';
-      }
-      if (normType.includes('incendio')) return 'Incêndio, Explosão e Queda de Raio';
-      if (normType.includes('vazamento') || normType.includes('tubul')) {
-        return 'Rompimento de Tubulação';
-      }
-      if (normType.includes('roubo') || normType.includes('subtr')) return 'Subtração de Bens';
-      return COVERAGES_BY_TYPE.Residencial[0];
-    }
-    if (policyType === 'Empresarial') {
-      if (normType.includes('eletric')) return 'Danos Elétricos';
-      if (normType.includes('incendio')) return 'Incêndio / Conteúdo';
-      return COVERAGES_BY_TYPE.Empresarial[0];
-    }
-    return COVERAGES_BY_TYPE.Vida[0];
-  };
+  const resolveCoverageFromOccurrence = (): string =>
+    resolveFlowCoverageForParams(policyType, occurrenceType, autoInvolvement, policyTypes);
 
   const buildLinkedContacts = (): LinkedWhatsAppContact[] => {
     const list: LinkedWhatsAppContact[] = [];
@@ -754,54 +1103,45 @@ export function FlowIntakeModal({
     const resolvedInsurer = insurer.trim() || 'A definir';
     const resolvedDate = occurrenceDate.trim() || todayYMD;
     const resolvedCoverage = resolveCoverageFromOccurrence();
-    const matchedRule = rules.find(
-      (r) =>
-        normalizeSearchText(r.insurer) === normalizeSearchText(resolvedInsurer) &&
-        r.policyType === policyType
-    );
+    const resolvedChecklist = resolveChecklistForContext({
+      rules,
+      previousClaims: claims,
+      insurer: resolvedInsurer,
+      policyType,
+      coverage: resolvedCoverage,
+      specificCoverage: occurrenceType.trim() || resolvedCoverage,
+    });
+    const matchedRule = resolvedChecklist.matchedRule;
 
-    let createdClient: ClientRecord | undefined;
-    let finalClientId =
-      selectedClient?.id || autoSavedClaim?.clientId || `cli-prelim-${Date.now()}`;
-    if (showNewClientInline && insuredName.trim()) {
-      finalClientId = `cli-${Date.now()}`;
-      createdClient = {
-        id: finalClientId,
-        name: insuredName.trim(),
-        phone: newClientPhone.trim() || whatsappPhone.trim(),
-        email: newClientEmail.trim(),
-        documentId: newClientDoc.trim(),
-        boletoStatus,
-        policies:
-          resolvedInsurer !== 'A definir'
-            ? [
-                {
-                  id: `pol-${Date.now()}`,
-                  insurer: resolvedInsurer,
-                  policyNumber: policyNumber.trim() || 'A informar',
-                  type: policyType,
-                  vigenciaStart: vigenciaStart || todayYMD,
-                  vigenciaEnd: vigenciaEnd || '',
-                  plate: vehiclePlate.trim().toUpperCase() || undefined,
-                },
-              ]
-            : [],
-      };
+    let canonicalClient: ClientRecord | undefined = selectedClient ?? undefined;
+    if (!canonicalClient && isValidRegisterableClientName(insuredName)) {
+      canonicalClient =
+        resolveOrRegisterInsuredByName(insuredName, { quiet: true }) ?? undefined;
+    }
+    if (canonicalClient) {
+      canonicalClient = syncLinkedClientProgressively(canonicalClient) ?? canonicalClient;
     }
 
+    const createdClient: ClientRecord | undefined = canonicalClient;
+    const finalClientId =
+      canonicalClient?.id || autoSavedClaim?.clientId || `cli-prelim-${Date.now()}`;
+
+    const existingAutoLabels = (autoSavedClaim?.checklist ?? []).map((item) => item.label);
+    const autoHasCheckedItems = (autoSavedClaim?.checklist ?? []).some((item) => item.received);
+    const autoIsUntouchedGeneric =
+      !autoHasCheckedItems &&
+      (existingAutoLabels.length === 0 ||
+        areChecklistLabelsEqual(existingAutoLabels, DEFAULT_FALLBACK_CHECKLIST) ||
+        areChecklistLabelsEqual(existingAutoLabels, LEGACY_FLOW_GENERIC_CHECKLIST));
+
     const checklistItems =
-      autoSavedClaim?.checklist ??
-      (
-        matchedRule?.checklist ?? [
-          'Apólice / confirmação de dados do segurado',
-          'Fotos ou evidências da ocorrência',
-          'Documentos pessoais / BO (quando aplicável)',
-        ]
-      ).map((label, idx) => ({
-        id: `chk-${Date.now()}-${idx}`,
-        label,
-        received: false,
-      }));
+      autoSavedClaim?.checklist && !autoIsUntouchedGeneric
+        ? autoSavedClaim.checklist
+        : resolvedChecklist.items.map((label, idx) => ({
+            id: `chk-${Date.now()}-${idx}`,
+            label,
+            received: false,
+          }));
 
     const detailLine = [
       occurrenceType ? `Tipo: ${occurrenceType}` : '',
@@ -828,11 +1168,11 @@ export function FlowIntakeModal({
       id: autoSavedClaim?.id ?? `clm-${Date.now()}`,
       protocol: autoSavedClaim?.protocol ?? generateProtocol(),
       clientId: finalClientId,
-      clientName: resolvedClientName,
-      clientDocumentId: selectedClient?.documentId || newClientDoc.trim() || undefined,
+      clientName: canonicalClient?.name || resolvedClientName,
+      clientDocumentId: canonicalClient?.documentId || newClientDoc.trim() || undefined,
       clientPhone:
-        selectedClient?.phone || newClientPhone.trim() || whatsappPhone.trim() || 'Não informado',
-      clientEmail: selectedClient?.email || newClientEmail.trim() || undefined,
+        canonicalClient?.phone || newClientPhone.trim() || whatsappPhone.trim() || 'Não informado',
+      clientEmail: canonicalClient?.email || newClientEmail.trim() || undefined,
       whatsappAlias: whatsappAlias.trim() || undefined,
       whatsappPhone: whatsappPhone.trim() || undefined,
       whatsappContactRelation: effectiveRelation,
@@ -840,16 +1180,17 @@ export function FlowIntakeModal({
       preliminaryStatus,
       isPreliminary: true,
       insuredLinkStatus:
-        selectedClient || createdClient || insuredLinkStatus === 'confirmado'
-          ? 'confirmado'
-          : 'pendente',
+        canonicalClient || insuredLinkStatus === 'confirmado' ? 'confirmado' : 'pendente',
       occurrenceType: occurrenceType.trim() || 'Outro',
       autoInvolvement: policyType === 'Auto' ? autoInvolvement : undefined,
       thirdPartyInfo: buildThirdPartyPayload(),
-      clientAddress: selectedClient?.address,
-      bankAccount: selectedClient?.bankAccount,
+      clientAddress: canonicalClient?.address,
+      bankAccount: canonicalClient?.bankAccount,
       boletoStatus,
-      policyId: selectedClient?.policies[0]?.id || autoSavedClaim?.policyId || `pol-prelim-${Date.now()}`,
+      policyId:
+        canonicalClient?.policies[0]?.id ||
+        autoSavedClaim?.policyId ||
+        `pol-prelim-${Date.now()}`,
       policyNumber: policyNumber.trim() || 'A complementar',
       insurer: resolvedInsurer,
       policyType,
@@ -884,6 +1225,7 @@ export function FlowIntakeModal({
 
   const handleSavePreliminary = () => {
     const { claim, createdClient } = buildCurrentPreliminaryClaim();
+    clearFlowIntakeDraft();
     onSavePreliminaryClaim(claim, createdClient);
     onClose();
   };
@@ -896,6 +1238,7 @@ export function FlowIntakeModal({
         `Novo card aberto e salvo automaticamente após confirmação (${preliminaryStatus})`
       );
       setAutoSavedClaim(claim);
+      clearFlowIntakeDraft();
       onSavePreliminaryClaim(claim, createdClient, { autoSave: true, keepModalOpen: true });
     }
   };
@@ -905,6 +1248,7 @@ export function FlowIntakeModal({
       onDiscardAutoSavedClaim(autoSavedClaim.id);
     }
     setAutoSavedClaim(null);
+    clearFlowIntakeDraft();
     onClose();
   };
 
@@ -920,6 +1264,14 @@ export function FlowIntakeModal({
 
   const handleGoToFullScreen = () => {
     let syncedClaim: ClaimRecord | undefined;
+    let resolvedClient = selectedClient;
+    if (!resolvedClient && isValidRegisterableClientName(insuredName)) {
+      resolvedClient = resolveOrRegisterInsuredByName(insuredName, { quiet: true });
+    }
+    if (resolvedClient) {
+      resolvedClient = syncLinkedClientProgressively(resolvedClient) ?? resolvedClient;
+    }
+    clearFlowIntakeDraft();
     if (autoSavedClaim) {
       const { claim, createdClient } = buildCurrentPreliminaryClaim(
         `Transferido do Flow para Tela Completa (${preliminaryStatus})`
@@ -929,11 +1281,11 @@ export function FlowIntakeModal({
     }
     const prefill: OpenClaimPrefill = {
       existingClaimToEdit: syncedClaim,
-      clientId: selectedClient?.id || undefined,
-      name: selectedClient?.name || insuredName.trim() || '',
-      documentId: selectedClient?.documentId || newClientDoc.trim() || undefined,
-      phone: selectedClient?.phone || newClientPhone.trim() || '',
-      email: selectedClient?.email || newClientEmail.trim() || undefined,
+      clientId: resolvedClient?.id || undefined,
+      name: resolvedClient?.name || insuredName.trim() || '',
+      documentId: newClientDoc.trim() || resolvedClient?.documentId || undefined,
+      phone: newClientPhone.trim() || resolvedClient?.phone || '',
+      email: newClientEmail.trim() || resolvedClient?.email || undefined,
       boletoStatus,
       occurrenceDate: occurrenceDate || todayYMD,
       occurrenceDescription: summary.trim() || undefined,
@@ -1009,6 +1361,23 @@ export function FlowIntakeModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {hasSavedFlowDraft && !autoSavedClaim && (
+              <div className="flex items-center gap-2 text-xs mr-1">
+                <span className="inline-flex items-center gap-1 font-medium text-emerald-700 whitespace-nowrap">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{flowDraftRestored ? 'Rascunho recuperado' : 'Rascunho salvo'}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleClearFlowSavedDraft}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:text-red-700 border border-slate-200 hover:border-red-200 rounded hover:bg-red-50/50 transition-colors whitespace-nowrap shrink-0"
+                  title="Limpar rascunho salvo do Flow"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Limpar</span>
+                </button>
+              </div>
+            )}
             <button
               type="button"
               onClick={handleGoToFullScreen}
@@ -1113,7 +1482,17 @@ export function FlowIntakeModal({
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 tabular-nums">
                         <span>Data: {formatDateBR(claim.occurrenceDate)}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{claim.occurrenceType || claim.coverage}</span>
+                        <span
+                          title={
+                            hasNarrowedCoverageDisplay(claim)
+                              ? `Cobertura da apólice: ${claim.coverage}`
+                              : undefined
+                          }
+                        >
+                          {hasNarrowedCoverageDisplay(claim)
+                            ? getClaimDisplayCoverage(claim)
+                            : claim.occurrenceType || getClaimDisplayCoverage(claim)}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span className="text-amber-800 font-medium">{reasons.join(' · ')}</span>
                       </div>
@@ -1137,6 +1516,7 @@ export function FlowIntakeModal({
                               ? autoInvolvement
                               : undefined,
                         });
+                        clearFlowIntakeDraft();
                         onClose();
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 rounded-md hover:bg-amber-800 transition-colors whitespace-nowrap shrink-0"
@@ -1240,184 +1620,246 @@ export function FlowIntakeModal({
                   />
                 )}
 
-                {/* Segurado Link Box */}
+                {/* Segurado Link Box (1º Nome -> 2º CPF/CNPJ -> 3º Demais Informações) */}
                 <div className="pt-3 border-t border-slate-100 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-semibold text-slate-700">
-                      Segurado Titular da Apólice
+                      Segurado Titular da Apólice (1º Nome · 2º CPF/CNPJ · 3º Contato)
                     </label>
                     <div className="flex items-center gap-3 text-xs">
                       {!selectedClient && whatsappAlias && (
                         <button
                           type="button"
                           onClick={() => {
-                            setInsuredName(whatsappAlias);
-                            setInsuredLinkStatus('confirmado');
+                            resolveOrRegisterInsuredByName(whatsappAlias);
                           }}
                           className="text-blue-600 hover:underline font-medium"
                         >
                           Usar apelido como segurado
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowNewClientInline((v) => !v);
-                          if (!showNewClientInline) {
+                      {selectedClient && (
+                        <button
+                          type="button"
+                          onClick={() => {
                             setSelectedClientId('');
-                            setNewClientPhone(whatsappPhone);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 text-slate-700 hover:text-blue-700 font-medium"
-                      >
-                        <UserPlus className="w-3.5 h-3.5" />
-                        <span>{showNewClientInline ? 'Cancelar novo' : 'Novo segurado'}</span>
-                      </button>
+                            setInsuredLinkStatus('pendente');
+                            setClientAutoStatusNote(null);
+                            setInsuredDropdownOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 underline font-medium"
+                        >
+                          <UserPlus className="w-3.5 h-3.5" />
+                          <span>Trocar segurado</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {selectedClient ? (
-                    <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-md flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-                          <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                          <span className="truncate">{selectedClient.name}</span>
-                        </div>
-                        <div className="mt-0.5 text-xs text-slate-600 flex flex-wrap items-center gap-1.5 tabular-nums">
-                          <span>{selectedClient.phone || 'Sem telefone'}</span>
-                          {selectedClient.documentId && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>{selectedClient.documentId}</span>
-                            </>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span>Boleto: {selectedClient.boletoStatus}</span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
+                  {/* Unified 1st field: Client Name with instant autocomplete & auto-registration */}
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={insuredName}
+                      onFocus={() => {
+                        setInsuredDropdownOpen(true);
+                        setInsuredHighlightIdx(0);
+                        insuredDropdownNavigatedRef.current = false;
+                      }}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setInsuredName(val);
+                        setClientSearch(val);
+                        setInsuredDropdownOpen(true);
+                        setInsuredHighlightIdx(0);
+                        insuredDropdownNavigatedRef.current = false;
+                        setClientAutoStatusNote(null);
+                        if (
+                          selectedClient &&
+                          normalizeSearchText(selectedClient.name) !== normalizeSearchText(val)
+                        ) {
                           setSelectedClientId('');
-                          setInsuredLinkStatus('pendente');
-                        }}
-                        className="text-xs font-medium text-slate-600 hover:text-slate-900 underline"
-                      >
-                        Trocar segurado
-                      </button>
-
-                      {/* Policy quick-select buttons if client has multiple policies */}
-                      {selectedClient.policies.length > 0 && (
-                        <div className="w-full pt-2 mt-1 border-t border-emerald-200/80 flex flex-wrap items-center gap-1.5">
-                          <span className="text-xs text-slate-600 mr-1">Apólices:</span>
-                          {selectedClient.policies.map((pol) => {
-                            const active =
-                              normalizeSearchText(pol.insurer) === normalizeSearchText(insurer) &&
-                              pol.type === policyType;
-                            return (
-                              <button
-                                key={pol.id}
-                                type="button"
-                                onClick={() => {
-                                  setInsurer(pol.insurer);
-                                  setPolicyType(pol.type);
-                                  setPolicyNumber(pol.policyNumber);
-                                  setVigenciaStart(pol.vigenciaStart);
-                                  setVigenciaEnd(pol.vigenciaEnd);
-                                  if (pol.plate) setVehiclePlate(pol.plate);
-                                }}
-                                className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
-                                  active
-                                    ? 'bg-blue-600 text-white border-blue-600'
-                                    : 'bg-white text-slate-700 border-slate-200 hover:border-blue-400'
-                                }`}
-                              >
-                                {pol.insurer} · {pol.type}
-                                {pol.plate ? ` (${pol.plate})` : ''}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div className="relative">
-                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            type="text"
-                            value={clientSearch}
-                            onChange={(e) => setClientSearch(e.target.value)}
-                            placeholder="Buscar segurado já cadastrado..."
-                            className="w-full pl-8 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
-                          />
-                        </div>
-                        <input
-                          type="text"
-                          value={insuredName}
-                          onChange={(e) => {
-                            setInsuredName(e.target.value);
-                            if (e.target.value.trim().length >= 3) {
-                              setInsuredLinkStatus('confirmado');
+                          setInsuredLinkStatus(val.trim().length >= 3 ? 'confirmado' : 'pendente');
+                        } else if (val.trim().length >= 3) {
+                          setInsuredLinkStatus('confirmado');
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setInsuredDropdownOpen(false);
+                        } else if (e.key === 'ArrowDown' && filteredClients.length > 0) {
+                          e.preventDefault();
+                          setInsuredDropdownOpen(true);
+                          insuredDropdownNavigatedRef.current = true;
+                          setInsuredHighlightIdx((idx) => (idx + 1) % filteredClients.length);
+                        } else if (e.key === 'ArrowUp' && filteredClients.length > 0) {
+                          e.preventDefault();
+                          insuredDropdownNavigatedRef.current = true;
+                          setInsuredHighlightIdx(
+                            (idx) => (idx - 1 + filteredClients.length) % filteredClients.length
+                          );
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const raw = e.currentTarget.value;
+                          const exactMatch =
+                            findExactClientByName(raw, clients) ??
+                            findClientByCpfCnpj(raw, clients);
+                          if (
+                            insuredDropdownOpen &&
+                            filteredClients.length > 0 &&
+                            (insuredDropdownNavigatedRef.current || exactMatch)
+                          ) {
+                            const picked =
+                              exactMatch ??
+                              filteredClients[
+                                Math.min(insuredHighlightIdx, filteredClients.length - 1)
+                              ];
+                            if (picked) {
+                              pickedInsuredFromDropdownRef.current = true;
+                              handleSelectClient(picked, true);
+                              return;
                             }
-                          }}
-                          placeholder="Ou digite o nome do segurado (opcional agora)"
-                          className="w-full px-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
-                        />
-                      </div>
+                          }
+                          pickedInsuredFromDropdownRef.current = true;
+                          resolveOrRegisterInsuredByName(raw);
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const raw = e.currentTarget.value;
+                        window.setTimeout(() => {
+                          setInsuredDropdownOpen(false);
+                          if (pickedInsuredFromDropdownRef.current) {
+                            pickedInsuredFromDropdownRef.current = false;
+                            return;
+                          }
+                          resolveOrRegisterInsuredByName(raw);
+                        }, 150);
+                      }}
+                      placeholder="1º Digite o nome do segurado (busca, autocompleta ou cadastra automaticamente)..."
+                      className={`w-full pl-8 pr-8 py-1.5 text-sm border rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white ${
+                        selectedClient
+                          ? 'bg-emerald-50/70 border-emerald-300 font-medium'
+                          : 'bg-slate-50 border-slate-200'
+                      }`}
+                    />
+                    {selectedClient && (
+                      <UserCheck
+                        className="w-4 h-4 text-emerald-700 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-label="Cliente vinculado"
+                      />
+                    )}
 
-                      {clientSearch.trim().length > 0 && (
-                        <div className="max-h-36 overflow-y-auto bg-white border border-slate-200 rounded-md divide-y divide-slate-100">
-                          {filteredClients.length === 0 ? (
-                            <p className="px-3 py-2 text-xs text-slate-500">
-                              Nenhum segurado encontrado para "{clientSearch}".
-                            </p>
-                          ) : (
-                            filteredClients.map((c) => (
-                              <button
-                                key={c.id}
-                                type="button"
-                                onClick={() => handleSelectClient(c)}
-                                className="w-full px-3 py-2 text-left hover:bg-blue-50 transition-colors flex items-center justify-between gap-2"
-                              >
-                                <span className="text-sm font-medium text-slate-900 truncate">
+                    {insuredDropdownOpen &&
+                      insuredName.trim().length > 0 &&
+                      filteredClients.length > 0 && (
+                        <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-44 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg divide-y divide-slate-100">
+                          {filteredClients.map((c, idx) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                pickedInsuredFromDropdownRef.current = true;
+                                handleSelectClient(c, true);
+                              }}
+                              className={`w-full px-3 py-2 text-left transition-colors flex items-center justify-between gap-2 ${
+                                insuredDropdownNavigatedRef.current && idx === insuredHighlightIdx
+                                  ? 'bg-blue-50'
+                                  : 'hover:bg-blue-50'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <span className="text-sm font-medium text-slate-900 truncate block">
                                   {c.name}
                                 </span>
-                                <span className="text-xs font-mono text-slate-500 shrink-0">
-                                  {c.phone || c.documentId || 'Sem tel.'}
+                                <span className="text-[11px] text-slate-500 truncate block">
+                                  {c.policies[0]?.insurer || 'Sem apólice'}
+                                  {c.documentId ? ` · CPF/CNPJ ${c.documentId}` : ''}
                                 </span>
-                              </button>
-                            ))
-                          )}
+                              </div>
+                              <span className="text-xs font-mono text-slate-500 shrink-0">
+                                {c.phone || 'Sem tel.'}
+                              </span>
+                            </button>
+                          ))}
                         </div>
                       )}
+                  </div>
 
-                      {showNewClientInline && (
-                        <div className="p-3 bg-slate-50 border border-slate-200 rounded-md grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                          <input
-                            type="text"
-                            value={newClientDoc}
-                            onChange={(e) => setNewClientDoc(e.target.value)}
-                            placeholder="CPF / CNPJ (opcional)"
-                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                          />
-                          <input
-                            type="text"
-                            value={newClientPhone}
-                            onChange={(e) => setNewClientPhone(e.target.value)}
-                            placeholder="Telefone do segurado"
-                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                          />
-                          <input
-                            type="email"
-                            value={newClientEmail}
-                            onChange={(e) => setNewClientEmail(e.target.value)}
-                            placeholder="E-mail (opcional)"
-                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                          />
-                        </div>
-                      )}
+                  {clientAutoStatusNote && (
+                    <p className="text-[11px] font-medium text-emerald-700">
+                      {clientAutoStatusNote}
+                    </p>
+                  )}
+
+                  {/* 2º CPF/CNPJ + 3º Telefone / E-mail (pre-filled when linked, editable to enrich client) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <input
+                      type="text"
+                      value={newClientDoc}
+                      onChange={(e) => setNewClientDoc(e.target.value)}
+                      onBlur={() => {
+                        if (selectedClient) syncLinkedClientProgressively(selectedClient);
+                      }}
+                      placeholder="2º CPF / CNPJ"
+                      className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={newClientPhone}
+                      onChange={(e) => setNewClientPhone(e.target.value)}
+                      onBlur={() => {
+                        if (selectedClient) syncLinkedClientProgressively(selectedClient);
+                      }}
+                      placeholder="3º Telefone do segurado"
+                      className="px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                    />
+                    <input
+                      type="email"
+                      value={newClientEmail}
+                      onChange={(e) => setNewClientEmail(e.target.value)}
+                      onBlur={() => {
+                        if (selectedClient) syncLinkedClientProgressively(selectedClient);
+                      }}
+                      placeholder="3º E-mail (opcional)"
+                      className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+                    />
+                  </div>
+
+                  {/* Policy quick-select buttons if linked client has multiple policies */}
+                  {selectedClient && selectedClient.policies.length > 0 && (
+                    <div className="p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-md flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-medium text-emerald-900 mr-1">
+                        Apólices de {selectedClient.name.split(' ')[0]}:
+                      </span>
+                      {selectedClient.policies.map((pol) => {
+                        const active =
+                          normalizeSearchText(pol.insurer) === normalizeSearchText(insurer) &&
+                          pol.type === policyType;
+                        return (
+                          <button
+                            key={pol.id}
+                            type="button"
+                            onClick={() => {
+                              setInsurer(pol.insurer);
+                              setPolicyType(pol.type);
+                              setPolicyNumber(pol.policyNumber);
+                              setVigenciaStart(pol.vigenciaStart);
+                              setVigenciaEnd(pol.vigenciaEnd);
+                              if (pol.plate) setVehiclePlate(pol.plate);
+                            }}
+                            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white text-slate-700 border-slate-200 hover:border-blue-400'
+                            }`}
+                          >
+                            {pol.insurer} · {pol.type}
+                            {pol.plate ? ` (${pol.plate})` : ''}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1578,7 +2020,7 @@ export function FlowIntakeModal({
                       onChange={(e) => setPolicyType(e.target.value as PolicyType)}
                       className="w-full px-2.5 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
                     >
-                      {POLICY_TYPES.map((pt) => (
+                      {policyTypeOptions.map((pt) => (
                         <option key={pt} value={pt}>
                           {pt}
                         </option>
@@ -1714,6 +2156,7 @@ export function FlowIntakeModal({
                                     },
                                     autoInvolvement: 'segurado_e_terceiro',
                                   });
+                                  clearFlowIntakeDraft();
                                   onClose();
                                 }}
                                 className="px-2.5 py-1 text-xs font-semibold text-white bg-blue-600 rounded hover:bg-blue-700 whitespace-nowrap shrink-0"

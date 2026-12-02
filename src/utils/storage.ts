@@ -1,24 +1,35 @@
-import type {
-  AddressInfo,
-  ClaimRecord,
-  ClientRecord,
-  FlowQuestionsConfig,
-  InsurerRule,
-  PdfFormTemplate,
-  PolicyType,
-  RepairShop,
-  WorkflowAutomationConfig,
+import {
+  COVERAGES_BY_TYPE,
+  POLICY_TYPES,
+  type AddressInfo,
+  type AutoDeclarationProfile,
+  type ClaimRecord,
+  type ClientRecord,
+  type EmlPatternConfig,
+  type FlowQuestionsConfig,
+  type InsurerRule,
+  type PdfFormTemplate,
+  type PolicyType,
+  type PolicyTypeDefinition,
+  type RepairShop,
+  type WorkflowAutomationConfig,
+  type WorkflowTemplateKey,
 } from '../types/claims';
 import {
+  ALLSEG_SEED_RULES,
   SEED_CLAIMS,
   SEED_CLIENTS,
   SEED_REPAIR_SHOPS,
   SEED_RULES,
 } from '../data/seedData';
 import { BUILT_IN_PDF_TEMPLATES } from '../data/pdfTemplates';
+import { normalizeAndSplitCoverages } from './coverageNormalization';
 import { DEFAULT_CLAIM_OPENING_EMAIL } from '../data/insurers';
 import { DEFAULT_FLOW_QUESTIONS_CONFIG } from './flowIntakeEngine';
 import { DEFAULT_WORKFLOW_CONFIG } from './workflowEngine';
+import { DEFAULT_EML_PATTERN_CONFIG, normalizeEmlPatternConfig } from './emlTemplates';
+import { BUILT_IN_AUTO_DECLARATION_PROFILES } from './autoDeclaration';
+import { clearAllClaimDrafts } from './claimDraftStorage';
 
 export const STORAGE_KEYS = {
   CLAIMS: 'sinistroflow_claims_v1',
@@ -26,12 +37,50 @@ export const STORAGE_KEYS = {
   CLAIMS_UPDATED_AT: 'sinistroflow_claims_updated_at_v1',
   RULES: 'sinistroflow_rules_v3',
   RULES_MATRIZ_EMAIL_MIGRATED_V1: 'sinistroflow_rules_matriz_email_v1',
+  RULES_ALLSEG_MIGRATED_V1: 'sinistroflow_rules_allseg_v1',
   CLIENTS: 'sinistroflow_clients_v1',
+  DELETED_CLIENT_IDS: 'sinistroflow_deleted_client_ids_v1',
+  CLIENTS_UPDATED_AT: 'sinistroflow_clients_updated_at_v1',
   SHOPS: 'sinistroflow_shops_v1',
+  SHOPS_REAL_SEED_MIGRATED_V1: 'sinistroflow_shops_real_seed_v1',
   TEMPLATES: 'sinistroflow_pdf_templates_v1',
+  POLICY_TYPES: 'sinistroflow_policy_types_v1',
   FLOW_QUESTIONS: 'sinistroflow_flow_questions_v1',
   WORKFLOW_CONFIG: 'sinistroflow_workflow_config_v1',
+  EML_CONFIG: 'sinistroflow_eml_config_v1',
+  AUTO_DECLARATION_PROFILES: 'sinistroflow_auto_declaration_profiles_v1',
 };
+
+export const BUILT_IN_POLICY_TYPE_DEFINITIONS: PolicyTypeDefinition[] = [
+  {
+    id: 'ptype-builtin-auto',
+    name: 'Auto',
+    workflowTemplateKey: 'auto',
+    defaultCoverages: [...COVERAGES_BY_TYPE.Auto],
+    isBuiltIn: true,
+  },
+  {
+    id: 'ptype-builtin-residencial',
+    name: 'Residencial',
+    workflowTemplateKey: 'residencial',
+    defaultCoverages: [...COVERAGES_BY_TYPE.Residencial],
+    isBuiltIn: true,
+  },
+  {
+    id: 'ptype-builtin-empresarial',
+    name: 'Empresarial',
+    workflowTemplateKey: 'generico',
+    defaultCoverages: [...COVERAGES_BY_TYPE.Empresarial],
+    isBuiltIn: true,
+  },
+  {
+    id: 'ptype-builtin-vida',
+    name: 'Vida',
+    workflowTemplateKey: 'generico',
+    defaultCoverages: [...COVERAGES_BY_TYPE.Vida],
+    isBuiltIn: true,
+  },
+];
 
 export const SEED_CLAIM_IDS = new Set<string>(SEED_CLAIMS.map((c) => c.id));
 
@@ -117,37 +166,140 @@ export function saveClaims(claims: ClaimRecord[]): void {
 }
 
 export function loadRules(): InsurerRule[] {
-  const loaded = safeParse<InsurerRule[]>(STORAGE_KEYS.RULES, SEED_RULES);
+  let current = safeParse<InsurerRule[]>(STORAGE_KEYS.RULES, SEED_RULES);
   try {
+    let changed = false;
     if (!localStorage.getItem(STORAGE_KEYS.RULES_MATRIZ_EMAIL_MIGRATED_V1)) {
-      const migrated = loaded.map((rule) => ({
+      current = current.map((rule) => ({
         ...rule,
         insurerEmail: DEFAULT_CLAIM_OPENING_EMAIL,
       }));
-      localStorage.setItem(STORAGE_KEYS.RULES, JSON.stringify(migrated));
       localStorage.setItem(STORAGE_KEYS.RULES_MATRIZ_EMAIL_MIGRATED_V1, '1');
-      return migrated;
+      changed = true;
+    }
+
+    if (!localStorage.getItem(STORAGE_KEYS.RULES_ALLSEG_MIGRATED_V1)) {
+      const hasAllseg = current.some(
+        (rule) => normalizeText(rule.insurer) === 'allseg seguradora'
+      );
+      if (!hasAllseg) {
+        current = [...current, ...ALLSEG_SEED_RULES];
+        changed = true;
+      }
+      localStorage.setItem(STORAGE_KEYS.RULES_ALLSEG_MIGRATED_V1, '1');
+    }
+
+    if (changed) {
+      localStorage.setItem(STORAGE_KEYS.RULES, JSON.stringify(current));
     }
   } catch {
     // Ignore storage quota errors
   }
-  return loaded;
+  return current;
 }
 
 export function saveRules(rules: InsurerRule[]): void {
   localStorage.setItem(STORAGE_KEYS.RULES, JSON.stringify(rules));
 }
 
+export function loadDeletedClientIds(): string[] {
+  const parsed = safeParse<string[]>(STORAGE_KEYS.DELETED_CLIENT_IDS, []);
+  return Array.isArray(parsed)
+    ? Array.from(new Set(parsed.filter((id): id is string => typeof id === 'string' && id.length > 0)))
+    : [];
+}
+
+export function saveDeletedClientIds(ids: string[]): void {
+  const unique = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.length > 0)));
+  localStorage.setItem(STORAGE_KEYS.DELETED_CLIENT_IDS, JSON.stringify(unique));
+}
+
+export function loadClientsUpdatedAt(): string {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.CLIENTS_UPDATED_AT) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveClientsUpdatedAt(iso: string): void {
+  try {
+    localStorage.setItem(STORAGE_KEYS.CLIENTS_UPDATED_AT, iso);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function loadClients(): ClientRecord[] {
-  return safeParse<ClientRecord[]>(STORAGE_KEYS.CLIENTS, SEED_CLIENTS);
+  const raw = safeParse<ClientRecord[]>(STORAGE_KEYS.CLIENTS, SEED_CLIENTS);
+  const deletedSet = new Set(loadDeletedClientIds());
+  const list = Array.isArray(raw) ? raw : SEED_CLIENTS;
+  return list
+    .filter((client) => client && !deletedSet.has(client.id))
+    .map((client) => ({
+      ...client,
+      policies: (client.policies ?? []).map((pol) => {
+        if (!pol.contractedCoverages || pol.contractedCoverages.length === 0) {
+          return pol;
+        }
+        const norm = normalizeAndSplitCoverages(
+          pol.contractedCoverages,
+          pol.contractedCoverageDetails
+        );
+        return {
+          ...pol,
+          contractedCoverages: norm.names,
+          contractedCoverageDetails:
+            Object.keys(norm.detailsByName).length > 0 ? norm.detailsByName : undefined,
+        };
+      }),
+    }));
 }
 
 export function saveClients(clients: ClientRecord[]): void {
   localStorage.setItem(STORAGE_KEYS.CLIENTS, JSON.stringify(clients));
 }
 
+const LEGACY_GENERIC_SHOP_NAMES = new Set([
+  'auto center paulista credenciada',
+  'oficina prime pinheiros funilaria',
+  'rede brasil collision express',
+]);
+
+function normalizeCnpjDigits(cnpj?: string): string {
+  return (cnpj ?? '').replace(/\D/g, '');
+}
+
 export function loadRepairShops(): RepairShop[] {
-  return safeParse<RepairShop[]>(STORAGE_KEYS.SHOPS, SEED_REPAIR_SHOPS);
+  const loaded = safeParse<RepairShop[]>(STORAGE_KEYS.SHOPS, SEED_REPAIR_SHOPS);
+  try {
+    if (!localStorage.getItem(STORAGE_KEYS.SHOPS_REAL_SEED_MIGRATED_V1)) {
+      const keptCustom = (Array.isArray(loaded) ? loaded : []).filter(
+        (shop) => shop && !LEGACY_GENERIC_SHOP_NAMES.has(normalizeText(shop.name))
+      );
+
+      const seenNames = new Set(keptCustom.map((s) => normalizeText(s.name)));
+      const seenCnpjs = new Set(
+        keptCustom.map((s) => normalizeCnpjDigits(s.cnpj)).filter(Boolean)
+      );
+
+      const seededToAdd = SEED_REPAIR_SHOPS.filter((seed) => {
+        const seedName = normalizeText(seed.name);
+        const seedCnpj = normalizeCnpjDigits(seed.cnpj);
+        if (seenNames.has(seedName)) return false;
+        if (seedCnpj && seenCnpjs.has(seedCnpj)) return false;
+        return true;
+      });
+
+      const migrated = [...seededToAdd, ...keptCustom];
+      localStorage.setItem(STORAGE_KEYS.SHOPS, JSON.stringify(migrated));
+      localStorage.setItem(STORAGE_KEYS.SHOPS_REAL_SEED_MIGRATED_V1, '1');
+      return migrated;
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+  return Array.isArray(loaded) ? loaded : SEED_REPAIR_SHOPS;
 }
 
 export function saveRepairShops(shops: RepairShop[]): void {
@@ -163,6 +315,117 @@ export function loadPdfTemplates(): PdfFormTemplate[] {
 export function savePdfTemplates(templates: PdfFormTemplate[]): void {
   const customOnly = templates.filter((t) => !t.isBuiltIn);
   localStorage.setItem(STORAGE_KEYS.TEMPLATES, JSON.stringify(customOnly));
+}
+
+export function normalizePolicyTypeKey(value: string | undefined | null): string {
+  return normalizeText(value);
+}
+
+function isValidWorkflowTemplateKey(v: unknown): v is WorkflowTemplateKey {
+  return v === 'auto' || v === 'residencial' || v === 'generico';
+}
+
+export function loadPolicyTypes(): PolicyTypeDefinition[] {
+  const saved = safeParse<PolicyTypeDefinition[]>(STORAGE_KEYS.POLICY_TYPES, []);
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return BUILT_IN_POLICY_TYPE_DEFINITIONS.map((d) => ({
+      ...d,
+      defaultCoverages: [...d.defaultCoverages],
+    }));
+  }
+
+  const savedById = new Map<string, PolicyTypeDefinition>();
+  const savedByNormName = new Map<string, PolicyTypeDefinition>();
+  for (const item of saved) {
+    if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+    if (item.id) savedById.set(item.id, item);
+    savedByNormName.set(normalizePolicyTypeKey(item.name), item);
+  }
+
+  const mergedBuiltIns: PolicyTypeDefinition[] = BUILT_IN_POLICY_TYPE_DEFINITIONS.map((def) => {
+    const override = savedById.get(def.id) ?? savedByNormName.get(normalizePolicyTypeKey(def.name));
+    if (!override) {
+      return { ...def, defaultCoverages: [...def.defaultCoverages] };
+    }
+    const cleanCoverages = Array.isArray(override.defaultCoverages)
+      ? Array.from(
+          new Set(
+            override.defaultCoverages
+              .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+              .map((c) => c.trim())
+          )
+        )
+      : [...def.defaultCoverages];
+    return {
+      ...def,
+      workflowTemplateKey: isValidWorkflowTemplateKey(override.workflowTemplateKey)
+        ? override.workflowTemplateKey
+        : def.workflowTemplateKey,
+      defaultCoverages: cleanCoverages.length > 0 ? cleanCoverages : [...def.defaultCoverages],
+      isBuiltIn: true,
+    };
+  });
+
+  const builtInNormNames = new Set(BUILT_IN_POLICY_TYPE_DEFINITIONS.map((b) => normalizePolicyTypeKey(b.name)));
+  const customOnly: PolicyTypeDefinition[] = [];
+  const seenCustom = new Set<string>();
+
+  for (const item of saved) {
+    if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+    const norm = normalizePolicyTypeKey(item.name);
+    if (!norm || builtInNormNames.has(norm) || seenCustom.has(norm)) continue;
+    seenCustom.add(norm);
+    customOnly.push({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id : `ptype-${norm}`,
+      name: item.name.trim(),
+      workflowTemplateKey: isValidWorkflowTemplateKey(item.workflowTemplateKey)
+        ? item.workflowTemplateKey
+        : 'generico',
+      defaultCoverages: Array.isArray(item.defaultCoverages)
+        ? Array.from(
+            new Set(
+              item.defaultCoverages
+                .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+                .map((c) => c.trim())
+            )
+          )
+        : [],
+      isBuiltIn: false,
+    });
+  }
+
+  return [...mergedBuiltIns, ...customOnly];
+}
+
+export function savePolicyTypes(policyTypes: PolicyTypeDefinition[]): void {
+  localStorage.setItem(STORAGE_KEYS.POLICY_TYPES, JSON.stringify(policyTypes));
+}
+
+export function getAllPolicyTypeNames(policyTypes?: PolicyTypeDefinition[]): string[] {
+  const source = policyTypes && policyTypes.length > 0 ? policyTypes : BUILT_IN_POLICY_TYPE_DEFINITIONS;
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const name of [...POLICY_TYPES, ...source.map((p) => p.name)]) {
+    const trimmed = name.trim();
+    const norm = normalizePolicyTypeKey(trimmed);
+    if (!trimmed || seen.has(norm)) continue;
+    seen.add(norm);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+export function getDefaultCoveragesForPolicyType(
+  policyType: string,
+  policyTypes?: PolicyTypeDefinition[]
+): string[] {
+  const norm = normalizePolicyTypeKey(policyType);
+  const found = (policyTypes ?? []).find((p) => normalizePolicyTypeKey(p.name) === norm);
+  if (found && found.defaultCoverages.length > 0) {
+    return found.defaultCoverages;
+  }
+  const builtInKey = Object.keys(COVERAGES_BY_TYPE).find((k) => normalizePolicyTypeKey(k) === norm);
+  return builtInKey ? COVERAGES_BY_TYPE[builtInKey] ?? [] : [];
 }
 
 export function loadFlowQuestionsConfig(): FlowQuestionsConfig {
@@ -270,20 +533,95 @@ export function saveWorkflowConfig(config: WorkflowAutomationConfig): void {
   localStorage.setItem(STORAGE_KEYS.WORKFLOW_CONFIG, JSON.stringify(config));
 }
 
+export function loadEmlPatternConfig(): EmlPatternConfig {
+  const saved = safeParse<Partial<EmlPatternConfig> | null>(STORAGE_KEYS.EML_CONFIG, null);
+  if (!saved) return { ...DEFAULT_EML_PATTERN_CONFIG };
+  return normalizeEmlPatternConfig(saved);
+}
+
+export function saveEmlPatternConfig(config: EmlPatternConfig): void {
+  localStorage.setItem(STORAGE_KEYS.EML_CONFIG, JSON.stringify(config));
+}
+
+export function loadAutoDeclarationProfiles(): AutoDeclarationProfile[] {
+  const saved = safeParse<AutoDeclarationProfile[]>(
+    STORAGE_KEYS.AUTO_DECLARATION_PROFILES,
+    []
+  );
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return BUILT_IN_AUTO_DECLARATION_PROFILES.map((p) => ({ ...p }));
+  }
+
+  const savedById = new Map<string, AutoDeclarationProfile>();
+  for (const item of saved) {
+    if (!item || typeof item.id !== 'string' || typeof item.templateText !== 'string') continue;
+    savedById.set(item.id, item);
+  }
+
+  const builtInIds = new Set(BUILT_IN_AUTO_DECLARATION_PROFILES.map((b) => b.id));
+  const mergedBuiltIns = BUILT_IN_AUTO_DECLARATION_PROFILES.map((def) => {
+    const override = savedById.get(def.id);
+    if (!override) return { ...def };
+    return {
+      ...def,
+      name: typeof override.name === 'string' && override.name.trim() ? override.name.trim() : def.name,
+      description:
+        typeof override.description === 'string' ? override.description : def.description,
+      insurer: typeof override.insurer === 'string' ? override.insurer : def.insurer,
+      involvementScope: override.involvementScope ?? def.involvementScope,
+      templateText:
+        typeof override.templateText === 'string' && override.templateText.trim()
+          ? override.templateText
+          : def.templateText,
+      noThirdPartyFallbackText:
+        typeof override.noThirdPartyFallbackText === 'string'
+          ? override.noThirdPartyFallbackText
+          : def.noThirdPartyFallbackText,
+      isDefault: typeof override.isDefault === 'boolean' ? override.isDefault : def.isDefault,
+      isBuiltIn: true,
+      updatedAt: override.updatedAt,
+    };
+  });
+
+  const customOnly = saved
+    .filter((item) => item && typeof item.id === 'string' && !builtInIds.has(item.id) && typeof item.templateText === 'string')
+    .map((item) => ({
+      ...item,
+      isBuiltIn: false,
+    }));
+
+  const combined = [...mergedBuiltIns, ...customOnly];
+  if (!combined.some((p) => p.isDefault) && combined.length > 0) {
+    combined[0] = { ...combined[0], isDefault: true };
+  }
+  return combined;
+}
+
+export function saveAutoDeclarationProfiles(profiles: AutoDeclarationProfile[]): void {
+  localStorage.setItem(STORAGE_KEYS.AUTO_DECLARATION_PROFILES, JSON.stringify(profiles));
+}
+
 export function resetAllStorage() {
   saveDeletedClaimIds([]);
   saveClaims(SEED_CLAIMS);
   saveClaimsUpdatedAt(new Date().toISOString());
   saveRules(SEED_RULES);
+  saveDeletedClientIds([]);
   saveClients(SEED_CLIENTS);
+  saveClientsUpdatedAt(new Date().toISOString());
   saveRepairShops(SEED_REPAIR_SHOPS);
   savePdfTemplates(BUILT_IN_PDF_TEMPLATES);
+  savePolicyTypes(BUILT_IN_POLICY_TYPE_DEFINITIONS);
+  saveAutoDeclarationProfiles(BUILT_IN_AUTO_DECLARATION_PROFILES);
+  clearAllClaimDrafts();
   return {
     claims: SEED_CLAIMS,
     rules: SEED_RULES,
     clients: SEED_CLIENTS,
     shops: SEED_REPAIR_SHOPS,
     templates: BUILT_IN_PDF_TEMPLATES,
+    policyTypes: BUILT_IN_POLICY_TYPE_DEFINITIONS,
+    autoDeclarationProfiles: BUILT_IN_AUTO_DECLARATION_PROFILES,
   };
 }
 

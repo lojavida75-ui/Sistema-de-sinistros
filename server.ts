@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -7,14 +8,20 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
-import { registerCorporateMailRoutes } from './server/corporateMail';
+import { registerCorporateMailRoutes } from './server/corporateMail.ts';
+import { attachCrisisRealtimeHub } from './server/crisisRealtime.ts';
 import {
+  checkPdfPasswordRequired,
+  getAvailableParserProfiles,
+  isValidParserProfileId,
   parsePolicyPdfLocal,
   parsePolicyTextLocal,
+  PdfInvalidPasswordError,
   PdfNoTextLayerError,
+  PdfPasswordRequiredError,
   warmUpPdfParser,
   type LocalParsedDocumentResult,
-} from './server/policyPdfParser';
+} from './server/policyPdfParser.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -23,11 +30,6 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
-
-function isPdfBufferEncrypted(buf: Buffer): boolean {
-  // Check standard PDF encryption dictionary marker
-  return buf.includes(Buffer.from('/Encrypt'));
-}
 
 async function decryptPdfWithGhostscript(
   encryptedBuffer: Buffer,
@@ -89,6 +91,10 @@ function mergeMissingDocumentFields(
       primary.coberturas_contratadas.length > 0
         ? primary.coberturas_contratadas
         : fallback.coberturas_contratadas,
+    coberturas_detalhes:
+      primary.coberturas_contratadas.length > 0
+        ? primary.coberturas_detalhes
+        : fallback.coberturas_detalhes,
     forma_pagamento: primary.forma_pagamento || fallback.forma_pagamento,
     placa_veiculo: primary.placa_veiculo || fallback.placa_veiculo || null,
     status_pagamento:
@@ -103,6 +109,7 @@ function mergeMissingDocumentFields(
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '30mb' }));
 
   const EXTENSION_CACHE_PATH = path.join(
@@ -114,6 +121,7 @@ async function startServer() {
     'sinistroflow_extension_claim_events.json'
   );
   const CLAIMS_STORE_PATH = path.join(os.tmpdir(), 'sinistroflow_claims_store.json');
+  const CLIENTS_STORE_PATH = path.join(os.tmpdir(), 'sinistroflow_clients_store.json');
 
   const ALLOWED_CLAIM_STAGES = new Set([
     'Cliente fez pedido',
@@ -212,6 +220,45 @@ async function startServer() {
       .catch(() => {});
   };
 
+  interface ServerClientsStorePayload {
+    initialized: boolean;
+    clients: Array<Record<string, unknown>>;
+    deletedIds: string[];
+    updatedAt: string;
+  }
+
+  let clientsStore: ServerClientsStorePayload = {
+    initialized: false,
+    clients: [],
+    deletedIds: [],
+    updatedAt: '',
+  };
+
+  try {
+    if (fs.existsSync(CLIENTS_STORE_PATH)) {
+      const raw = fs.readFileSync(CLIENTS_STORE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw) as Partial<ServerClientsStorePayload>;
+      if (Array.isArray(parsed.clients)) {
+        clientsStore = {
+          initialized: parsed.initialized !== false,
+          clients: parsed.clients,
+          deletedIds: Array.isArray(parsed.deletedIds)
+            ? parsed.deletedIds.filter((id): id is string => typeof id === 'string')
+            : [],
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+        };
+      }
+    }
+  } catch {
+    // Ignore unreadable clients store
+  }
+
+  const persistClientsStore = async () => {
+    await fs.promises
+      .writeFile(CLIENTS_STORE_PATH, JSON.stringify(clientsStore), 'utf-8')
+      .catch(() => {});
+  };
+
   const persistExtensionCache = async () => {
     await fs.promises
       .writeFile(EXTENSION_CACHE_PATH, JSON.stringify(extensionClaimsCache), 'utf-8')
@@ -223,6 +270,50 @@ async function startServer() {
       .writeFile(EXTENSION_EVENTS_PATH, JSON.stringify(extensionClaimEventsQueue), 'utf-8')
       .catch(() => {});
   };
+
+  const crisisHub = attachCrisisRealtimeHub(app, httpServer, {
+    getServerClaimById: (claimId: string) =>
+      claimsStore.claims.find((c) => c && String(c.id) === claimId),
+    upsertServerClaim: async (incomingClaim: Record<string, unknown>) => {
+      const claimId = String(incomingClaim.id || '');
+      const nowIso = new Date().toISOString();
+      const idx = claimsStore.claims.findIndex((c) => c && String(c.id) === claimId);
+      const nextClaims = [...claimsStore.claims];
+      if (idx >= 0) {
+        nextClaims[idx] = { ...nextClaims[idx], ...incomingClaim };
+      } else {
+        nextClaims.unshift(incomingClaim);
+      }
+      claimsStore = {
+        initialized: true,
+        claims: nextClaims,
+        deletedIds: claimsStore.deletedIds.filter((id) => id !== claimId),
+        updatedAt: nowIso,
+      };
+      await persistClaimsStore();
+      return idx >= 0 ? nextClaims[idx] : incomingClaim;
+    },
+    upsertServerClient: async (incomingClient: Record<string, unknown>) => {
+      const clientId = String(incomingClient.id || '').trim();
+      if (!clientId) return incomingClient;
+      const nowIso = new Date().toISOString();
+      const idx = clientsStore.clients.findIndex((c) => c && String(c.id) === clientId);
+      const nextClients = [...clientsStore.clients];
+      if (idx >= 0) {
+        nextClients[idx] = { ...nextClients[idx], ...incomingClient };
+      } else {
+        nextClients.unshift(incomingClient);
+      }
+      clientsStore = {
+        initialized: true,
+        clients: nextClients,
+        deletedIds: clientsStore.deletedIds.filter((id) => id !== clientId),
+        updatedAt: nowIso,
+      };
+      await persistClientsStore();
+      return idx >= 0 ? nextClients[idx] : incomingClient;
+    },
+  });
 
   app.get('/api/state/claims', (_req: Request, res: Response) => {
     res.json(claimsStore);
@@ -236,7 +327,7 @@ async function startServer() {
         updatedAt?: unknown;
         resetDeleted?: unknown;
       };
-      if (!Array.isArray(body.claims) || body.claims.length > 2000) {
+      if (!Array.isArray(body.claims) || body.claims.length > 50000) {
         res.status(400).json({ error: 'Lista de sinistros inválida.' });
         return;
       }
@@ -262,6 +353,10 @@ async function startServer() {
       };
       await persistClaimsStore();
 
+      if (incomingDeleted.length > 0) {
+        crisisHub.unlinkDeletedClaims(incomingDeleted);
+      }
+
       // Immediately strip deleted claims from the Chrome Extension cache too
       if (deletedSet.size > 0 && extensionClaimsCache.claims.length > 0) {
         const nextExt = extensionClaimsCache.claims.filter(
@@ -284,6 +379,56 @@ async function startServer() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao salvar sinistros.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/state/clients', (_req: Request, res: Response) => {
+    res.json(clientsStore);
+  });
+
+  app.post('/api/state/clients', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        clients?: unknown;
+        deletedIds?: unknown;
+        updatedAt?: unknown;
+        resetDeleted?: unknown;
+      };
+      if (!Array.isArray(body.clients) || body.clients.length > 50000) {
+        res.status(400).json({ error: 'Lista de clientes inválida.' });
+        return;
+      }
+
+      const incomingDeleted = Array.isArray(body.deletedIds)
+        ? body.deletedIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : [];
+      const resetDeleted = body.resetDeleted === true;
+      const mergedDeleted = resetDeleted
+        ? Array.from(new Set(incomingDeleted))
+        : Array.from(new Set([...clientsStore.deletedIds, ...incomingDeleted]));
+      const deletedSet = new Set(mergedDeleted);
+
+      const filteredClients = (body.clients as Array<Record<string, unknown>>).filter(
+        (c) => c && typeof c === 'object' && (!c.id || !deletedSet.has(String(c.id)))
+      );
+
+      clientsStore = {
+        initialized: true,
+        clients: filteredClients,
+        deletedIds: mergedDeleted.slice(-500),
+        updatedAt: typeof body.updatedAt === 'string' ? body.updatedAt : new Date().toISOString(),
+      };
+      await persistClientsStore();
+
+      res.json({
+        ok: true,
+        count: clientsStore.clients.length,
+        deletedCount: clientsStore.deletedIds.length,
+        updatedAt: clientsStore.updatedAt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao salvar clientes.';
       res.status(500).json({ error: msg });
     }
   });
@@ -760,15 +905,23 @@ async function startServer() {
     }
   });
 
+  app.get('/api/parser-profiles', (_req: Request, res: Response) => {
+    res.json({ profiles: getAvailableParserProfiles() });
+  });
+
   app.post('/api/check-pdf-encryption', async (req: Request, res: Response) => {
     try {
-      const { fileBase64 } = req.body as { fileBase64?: string };
-      if (!fileBase64) {
+      const { fileBase64 } = req.body as { fileBase64?: unknown };
+      if (typeof fileBase64 !== 'string' || !fileBase64.trim()) {
         res.status(400).json({ error: 'Arquivo não enviado.' });
         return;
       }
       const buf = Buffer.from(fileBase64, 'base64');
-      const encrypted = isPdfBufferEncrypted(buf);
+      if (buf.length > 25 * 1024 * 1024) {
+        res.status(413).json({ error: 'Arquivo PDF excede o limite máximo de 25 MB.' });
+        return;
+      }
+      const encrypted = await checkPdfPasswordRequired(buf);
       res.json({ encrypted });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao verificar PDF.';
@@ -778,9 +931,13 @@ async function startServer() {
 
   app.post('/api/unlock-pdf', async (req: Request, res: Response) => {
     try {
-      const { fileBase64, password } = req.body as { fileBase64?: string; password?: string };
-      if (!fileBase64 || !password) {
+      const { fileBase64, password } = req.body as { fileBase64?: unknown; password?: unknown };
+      if (typeof fileBase64 !== 'string' || !fileBase64.trim() || typeof password !== 'string' || !password) {
         res.status(400).json({ error: 'Arquivo e senha são obrigatórios.' });
+        return;
+      }
+      if (password.length > 128) {
+        res.status(400).json({ error: 'Senha inválida.' });
         return;
       }
       const buf = Buffer.from(fileBase64, 'base64');
@@ -800,13 +957,32 @@ async function startServer() {
 
   app.post('/api/parse-document', async (req: Request, res: Response) => {
     try {
-      const { fileBase64, mimeType, rawText, password } = req.body as {
-        fileBase64?: string;
-        mimeType?: string;
-        rawText?: string;
-        fileName?: string;
-        password?: string;
+      const body = req.body as {
+        fileBase64?: unknown;
+        mimeType?: unknown;
+        rawText?: unknown;
+        fileName?: unknown;
+        password?: unknown;
+        profileId?: unknown;
       };
+
+      const fileBase64 = typeof body.fileBase64 === 'string' ? body.fileBase64.trim() : '';
+      const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : '';
+      const rawText = typeof body.rawText === 'string' ? body.rawText : '';
+      const password = typeof body.password === 'string' ? body.password : undefined;
+      const requestedProfile =
+        typeof body.profileId === 'string' && body.profileId.trim()
+          ? body.profileId.trim()
+          : 'auto';
+
+      if (!isValidParserProfileId(requestedProfile)) {
+        res.status(400).json({ error: 'Perfil de leitura de apólice inválido.' });
+        return;
+      }
+      if (password && password.length > 128) {
+        res.status(400).json({ error: 'Senha de PDF excede o tamanho permitido.' });
+        return;
+      }
 
       const hasRawText = Boolean(rawText && rawText.trim());
       if (!fileBase64 && !hasRawText) {
@@ -816,48 +992,44 @@ async function startServer() {
         return;
       }
 
-      // 1) Leitura local determinística de PDF (sem IA)
+      // 1) Leitura local determinística de PDF (sem IA) com suporte nativo a senha em memória
       if (fileBase64 && mimeType === 'application/pdf') {
-        let pdfBuffer: Buffer = Buffer.from(fileBase64, 'base64');
-        let effectiveBase64 = fileBase64;
-
-        if (isPdfBufferEncrypted(pdfBuffer)) {
-          if (!password) {
-            res.status(422).json({
-              code: 'PASSWORD_REQUIRED',
-              error: 'Este PDF é protegido por senha. Informe a senha do arquivo para continuar.',
-            });
-            return;
-          }
-          try {
-            pdfBuffer = await decryptPdfWithGhostscript(pdfBuffer, password);
-            effectiveBase64 = pdfBuffer.toString('base64');
-          } catch {
-            res.status(400).json({
-              code: 'INVALID_PASSWORD',
-              error: 'Senha incorreta para este PDF. Verifique e tente novamente.',
-            });
-            return;
-          }
+        const pdfBuffer = Buffer.from(fileBase64, 'base64');
+        if (pdfBuffer.length < 32) {
+          res.status(400).json({ error: 'Arquivo PDF inválido ou vazio.' });
+          return;
+        }
+        if (pdfBuffer.length > 25 * 1024 * 1024) {
+          res.status(413).json({ error: 'Arquivo PDF excede o limite máximo de 25 MB.' });
+          return;
         }
 
-        const pdfOutcome = await parsePolicyPdfLocal(pdfBuffer);
+        // Lê diretamente o buffer original com a senha no pdfjs (preserva 100% das fontes e texto)
+        const pdfOutcome = await parsePolicyPdfLocal(pdfBuffer, {
+          password,
+          profileId: requestedProfile,
+        });
+
         const finalData = hasRawText
-          ? mergeMissingDocumentFields(pdfOutcome.data, parsePolicyTextLocal(rawText!.trim()).data)
+          ? mergeMissingDocumentFields(
+              pdfOutcome.data,
+              parsePolicyTextLocal(rawText.trim(), { profileId: requestedProfile }).data
+            )
           : pdfOutcome.data;
 
         res.json({
           success: true,
           data: finalData,
           meta: pdfOutcome.meta,
-          unlockedBase64: password ? effectiveBase64 : undefined,
         });
         return;
       }
 
-      // 2) Se foi enviada imagem com texto complementar, extrai localmente pelo texto
+      // 2) Se foi enviado texto colado, extrai localmente pelo texto
       if (hasRawText) {
-        const textOutcome = parsePolicyTextLocal(rawText!.trim());
+        const textOutcome = parsePolicyTextLocal(rawText.trim(), {
+          profileId: requestedProfile,
+        });
         res.json({
           success: true,
           data: textOutcome.data,
@@ -873,6 +1045,20 @@ async function startServer() {
           'Fotos e prints não possuem camada de texto selecionável para leitura local sem IA. Envie o PDF digital original da seguradora ou cole o texto da apólice no campo de texto.',
       });
     } catch (error) {
+      if (error instanceof PdfPasswordRequiredError) {
+        res.status(422).json({
+          code: error.code,
+          error: error.message,
+        });
+        return;
+      }
+      if (error instanceof PdfInvalidPasswordError) {
+        res.status(400).json({
+          code: error.code,
+          error: error.message,
+        });
+        return;
+      }
       if (error instanceof PdfNoTextLayerError) {
         res.status(422).json({
           code: error.code,
@@ -882,7 +1068,8 @@ async function startServer() {
       }
       const rawMessage =
         error instanceof Error ? error.message : 'Erro desconhecido ao processar documento.';
-      console.error('Erro em /api/parse-document:', error);
+      // Nunca registra req.body (para jamais expor senha de PDF em log)
+      console.error('Erro em /api/parse-document:', rawMessage);
       res.status(500).json({
         error: `Falha na leitura local do documento: ${rawMessage}`,
       });
@@ -1508,6 +1695,155 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  // Cofre de Apólices PDF (armazenamento em disco fora do localStorage)
+  // =========================================================================
+  const POLICY_FILES_DIR = path.resolve(os.tmpdir(), 'sinistroflow_policy_files');
+  const VALID_POLICY_FILE_ID_RE = /^[a-zA-Z0-9_-]{4,100}$/;
+
+  const ensurePolicyFilesDir = async () => {
+    await fs.promises.mkdir(POLICY_FILES_DIR, { recursive: true });
+  };
+
+  const resolveConfinedPolicyPaths = (
+    fileId: string
+  ): { binPath: string; metaPath: string } | null => {
+    if (!VALID_POLICY_FILE_ID_RE.test(fileId)) return null;
+    const binPath = path.resolve(POLICY_FILES_DIR, `${fileId}.bin`);
+    const metaPath = path.resolve(POLICY_FILES_DIR, `${fileId}.meta.json`);
+    if (
+      !binPath.startsWith(POLICY_FILES_DIR + path.sep) ||
+      !metaPath.startsWith(POLICY_FILES_DIR + path.sep)
+    ) {
+      return null;
+    }
+    return { binPath, metaPath };
+  };
+
+  app.post('/api/policy-files', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        fileId?: unknown;
+        name?: unknown;
+        mimeType?: unknown;
+        base64?: unknown;
+      };
+      const rawBase64 = typeof body.base64 === 'string' ? body.base64.trim() : '';
+      const cleanBase64 = rawBase64.includes(',') ? (rawBase64.split(',')[1] ?? '') : rawBase64;
+      if (!cleanBase64) {
+        res.status(400).json({ error: 'Conteúdo da apólice ausente.' });
+        return;
+      }
+
+      const fileBuffer = Buffer.from(cleanBase64, 'base64');
+      if (!fileBuffer || fileBuffer.length === 0) {
+        res.status(400).json({ error: 'Arquivo da apólice inválido.' });
+        return;
+      }
+      if (fileBuffer.length > 25 * 1024 * 1024) {
+        res.status(413).json({ error: 'Arquivo da apólice excede o limite de 25 MB.' });
+        return;
+      }
+
+      const safeId =
+        typeof body.fileId === 'string' && VALID_POLICY_FILE_ID_RE.test(body.fileId)
+          ? body.fileId
+          : `polfile_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+      const paths = resolveConfinedPolicyPaths(safeId);
+      if (!paths) {
+        res.status(400).json({ error: 'Identificador de arquivo inválido.' });
+        return;
+      }
+
+      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+      const cleanName = (rawName || 'Apolice.pdf').replace(/[\r\n/\\]/g, '_').slice(0, 160);
+      const mimeType =
+        typeof body.mimeType === 'string' && body.mimeType.trim()
+          ? body.mimeType.trim().slice(0, 100)
+          : 'application/pdf';
+      const savedAt = new Date().toISOString();
+
+      await ensurePolicyFilesDir();
+      await fs.promises.writeFile(paths.binPath, fileBuffer);
+      const meta = {
+        fileId: safeId,
+        name: cleanName,
+        mimeType,
+        sizeBytes: fileBuffer.length,
+        savedAt,
+      };
+      await fs.promises.writeFile(paths.metaPath, JSON.stringify(meta), 'utf-8');
+
+      res.json({ ok: true, ref: meta });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao salvar arquivo da apólice.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/policy-files/:fileId', async (req: Request, res: Response) => {
+    try {
+      const fileId = typeof req.params.fileId === 'string' ? req.params.fileId : '';
+      const paths = resolveConfinedPolicyPaths(fileId);
+      if (!paths) {
+        res.status(400).json({ error: 'Identificador de arquivo inválido.' });
+        return;
+      }
+      if (!fs.existsSync(paths.binPath)) {
+        res.status(404).json({ error: 'Apólice não encontrada no servidor.' });
+        return;
+      }
+
+      let meta: {
+        fileId: string;
+        name: string;
+        mimeType: string;
+        sizeBytes?: number;
+        savedAt?: string;
+      } = {
+        fileId,
+        name: 'Apolice.pdf',
+        mimeType: 'application/pdf',
+      };
+
+      if (fs.existsSync(paths.metaPath)) {
+        try {
+          const rawMeta = await fs.promises.readFile(paths.metaPath, 'utf-8');
+          const parsed = JSON.parse(rawMeta) as Partial<typeof meta>;
+          meta = {
+            fileId,
+            name: parsed.name || 'Apolice.pdf',
+            mimeType: parsed.mimeType || 'application/pdf',
+            sizeBytes: parsed.sizeBytes,
+            savedAt: parsed.savedAt,
+          };
+        } catch {
+          // Keep default metadata
+        }
+      }
+
+      const bin = await fs.promises.readFile(paths.binPath);
+      if (req.query.download === '1') {
+        const safeDownloadName = meta.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.setHeader('Content-Type', meta.mimeType || 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+        res.send(bin);
+        return;
+      }
+
+      res.json({
+        ok: true,
+        ...meta,
+        sizeBytes: meta.sizeBytes ?? bin.length,
+        savedAt: meta.savedAt ?? new Date().toISOString(),
+        base64: bin.toString('base64'),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao recuperar arquivo da apólice.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // Register Corporate / Outlook 2019 (IMAP & SMTP) routes
   registerCorporateMailRoutes(app);
 
@@ -1596,7 +1932,7 @@ export class ErrorOverlay extends BaseOverlay {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`SinistroFlow server running on http://0.0.0.0:${PORT}`);
     void warmUpPdfParser();
   });

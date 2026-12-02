@@ -1,6 +1,7 @@
 import { PDFCheckBox, PDFDocument, PDFTextField, StandardFonts, rgb } from 'pdf-lib';
 import type { AddressInfo, ClaimRecord, PdfFieldKey, PdfFormTemplate } from '../types/claims';
 import { formatDateBR, isBrokerCorrespondenceAddress } from './storage';
+import { getClaimDisplayCoverage } from './coverageDisplay';
 
 function formatStreetAndNumber(addr?: AddressInfo): string {
   if (!addr) return '';
@@ -10,6 +11,46 @@ function formatStreetAndNumber(addr?: AddressInfo): string {
 function formatCityState(addr?: AddressInfo): string {
   if (!addr) return '';
   return [addr.cidade, addr.estado].filter(Boolean).join('/');
+}
+
+const PORTUGUESE_MONTHS = [
+  'JANEIRO',
+  'FEVEREIRO',
+  'MARÇO',
+  'ABRIL',
+  'MAIO',
+  'JUNHO',
+  'JULHO',
+  'AGOSTO',
+  'SETEMBRO',
+  'OUTUBRO',
+  'NOVEMBRO',
+  'DEZEMBRO',
+];
+
+function splitBrazilianPhone(phone?: string): { ddd: string; numero: string } {
+  const rawDigits = (phone ?? '').replace(/\D/g, '');
+  const digits =
+    rawDigits.length > 11 && rawDigits.startsWith('55') ? rawDigits.slice(2) : rawDigits;
+  if (digits.length === 11) {
+    return {
+      ddd: digits.slice(0, 2),
+      numero: `${digits.slice(2, 7)}-${digits.slice(7)}`,
+    };
+  }
+  if (digits.length === 10) {
+    return {
+      ddd: digits.slice(0, 2),
+      numero: `${digits.slice(2, 6)}-${digits.slice(6)}`,
+    };
+  }
+  if (digits.length >= 8) {
+    return {
+      ddd: '',
+      numero: digits,
+    };
+  }
+  return { ddd: '', numero: '' };
 }
 
 export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfFieldKey, string> {
@@ -29,6 +70,7 @@ export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfField
   const todayBR = todayDate.toLocaleDateString('pt-BR');
   const todayDay = String(todayDate.getDate()).padStart(2, '0');
   const todayMonth = String(todayDate.getMonth() + 1).padStart(2, '0');
+  const todayMonthName = PORTUGUESE_MONTHS[todayDate.getMonth()] ?? todayMonth;
   const todayYear = String(todayDate.getFullYear());
 
   const occParts = (claim.occurrenceDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -37,6 +79,9 @@ export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfField
   const occYear = occParts ? occParts[1] : '';
 
   const cityLabel = effectiveRisk?.cidade || '';
+
+  const effectivePhone = claim.clientPhone || claim.whatsappPhone || '';
+  const phoneParts = splitBrazilianPhone(effectivePhone);
 
   const bank = claim.bankAccount;
   const hasBankData = Boolean(
@@ -54,8 +99,18 @@ export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfField
       : bank.accountNumber
     : '';
 
-  const coverageRaw = (claim.occurrenceCause || claim.coverage || '').trim();
-  const coverageNorm = coverageRaw
+  const displayCoverage = getClaimDisplayCoverage(claim).trim();
+  const coverageRaw = (
+    claim.coverageDisplay?.trim() ||
+    claim.occurrenceCause?.trim() ||
+    displayCoverage ||
+    claim.coverage ||
+    ''
+  ).trim();
+  const coverageMatchPool = [coverageRaw, displayCoverage, claim.coverage]
+    .filter(Boolean)
+    .join(' ');
+  const coverageNorm = coverageMatchPool
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
@@ -91,7 +146,9 @@ export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfField
     nome_segurado: claim.clientName || '',
     qualidade_declarante: 'Segurado',
     cpf_cnpj: claim.clientDocumentId || '',
-    telefone_segurado: claim.clientPhone || claim.whatsappPhone || '',
+    telefone_segurado: effectivePhone,
+    telefone_ddd: phoneParts.ddd,
+    telefone_numero: phoneParts.numero,
     email_segurado: clientEmailSafe,
     numero_sinistro: claim.insurerClaimNumber || '',
     numero_apolice: claim.policyNumber || '',
@@ -115,8 +172,11 @@ export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfField
     data_ocorrencia_ano: occYear,
     data_hoje_dia: todayDay,
     data_hoje_mes: todayMonth,
+    data_hoje_mes_extenso: todayMonthName,
     data_hoje_ano: todayYear,
     declaracao_sem_outro_seguro_x: 'X',
+    recebido_por_segurado_x: 'X',
+    pep_nao_x: 'X',
     estimativa_prejuizo: (claim.estimatedLoss || '').replace(/^R\$\s*/i, ''),
     causa_evento: coverageRaw,
     descricao_fato: claim.occurrenceDescription || '',
@@ -152,28 +212,46 @@ export function resolveFieldValuesFromClaim(claim: ClaimRecord): Record<PdfField
   };
 }
 
-function wrapLines(text: string, maxCharsPerLine: number): string[] {
+function wrapLinesByWidth(
+  text: string,
+  font: { widthOfTextAtSize: (t: string, size: number) => number },
+  fontSize: number,
+  maxWidth: number,
+  maxLines: number
+): string[] {
   const paragraphs = text.split('\n');
-  const lines: string[] = [];
+  const allLines: string[] = [];
+
   for (const para of paragraphs) {
     const words = para.split(/\s+/).filter(Boolean);
     if (words.length === 0) {
-      lines.push('');
+      allLines.push('');
       continue;
     }
     let current = '';
     for (const word of words) {
       const candidate = current ? `${current} ${word}` : word;
-      if (candidate.length > maxCharsPerLine && current) {
-        lines.push(current);
+      if (current && font.widthOfTextAtSize(candidate, fontSize) > maxWidth) {
+        allLines.push(current);
         current = word;
       } else {
         current = candidate;
       }
     }
-    if (current) lines.push(current);
+    if (current) allLines.push(current);
   }
-  return lines;
+
+  if (allLines.length <= maxLines) {
+    return allLines;
+  }
+
+  const trimmed = allLines.slice(0, maxLines);
+  let last = trimmed[maxLines - 1] ?? '';
+  while (last.length > 3 && font.widthOfTextAtSize(`${last}…`, fontSize) > maxWidth) {
+    last = last.slice(0, -1).trimEnd();
+  }
+  trimmed[maxLines - 1] = last ? `${last}…` : '…';
+  return trimmed;
 }
 
 export async function loadTemplatePdfBytes(template: PdfFormTemplate): Promise<Uint8Array> {
@@ -198,9 +276,10 @@ export async function loadTemplatePdfBytes(template: PdfFormTemplate): Promise<U
 
 export async function generateFilledPdf(
   template: PdfFormTemplate,
-  claim: ClaimRecord
+  claim: ClaimRecord,
+  overrideSourceBytes?: Uint8Array
 ): Promise<Uint8Array> {
-  const sourceBytes = await loadTemplatePdfBytes(template);
+  const sourceBytes = overrideSourceBytes ?? (await loadTemplatePdfBytes(template));
   const pdfDoc = await PDFDocument.load(sourceBytes);
   const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const pages = pdfDoc.getPages();
@@ -208,7 +287,22 @@ export async function generateFilledPdf(
   const form = template.fields.some((f) => f.acroFieldName) ? pdfDoc.getForm() : null;
   let usedAcroForm = false;
 
-  // Limpa qualquer valor pré-existente no PDF original (evita vazar dados de clientes anteriores)
+  // 1) Aplica máscaras de limpeza (apaga dados fixos de teste gravados na arte original do PDF)
+  if (template.redactions && template.redactions.length > 0) {
+    for (const rect of template.redactions) {
+      const page = pages[rect.page];
+      if (!page) continue;
+      page.drawRectangle({
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        color: rgb(1, 1, 1),
+      });
+    }
+  }
+
+  // 2) Limpa qualquer valor pré-existente em campos AcroForm (evita vazar dados de testes anteriores)
   if (form) {
     for (const existingField of form.getFields()) {
       try {
@@ -225,6 +319,7 @@ export async function generateFilledPdf(
     }
   }
 
+  // 3) Preenche campos AcroForm e coordenadas
   for (const field of template.fields) {
     const rawValue = (values[field.key] ?? '').trim();
     if (!rawValue) continue;
@@ -238,6 +333,9 @@ export async function generateFilledPdf(
           continue;
         } else {
           const tf = form.getTextField(field.acroFieldName);
+          if (field.multiline) {
+            tf.enableMultiline();
+          }
           if (field.fontSize) {
             tf.setFontSize(field.fontSize);
           }
@@ -257,8 +355,9 @@ export async function generateFilledPdf(
     const textColor = rgb(0.06, 0.09, 0.16);
 
     if (field.multiline) {
-      const approxChars = Math.max(30, Math.floor((field.maxWidth ?? 480) / (fontSize * 0.52)));
-      const lines = wrapLines(rawValue, approxChars).slice(0, 6);
+      const maxWidth = field.maxWidth ?? 480;
+      const maxLines = field.maxLines ?? 5;
+      const lines = wrapLinesByWidth(rawValue, font, fontSize, maxWidth, maxLines);
       const stepY = field.lineHeight ?? fontSize + 3.5;
       lines.forEach((line, idx) => {
         page.drawText(line, {
@@ -270,7 +369,6 @@ export async function generateFilledPdf(
         });
       });
     } else {
-      // Truncate safely if way too wide
       const maxWidth = field.maxWidth ?? 300;
       let text = rawValue;
       while (text.length > 3 && font.widthOfTextAtSize(text, fontSize) > maxWidth) {

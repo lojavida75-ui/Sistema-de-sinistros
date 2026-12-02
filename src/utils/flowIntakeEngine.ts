@@ -94,6 +94,11 @@ export function getAllClaimPhones(claim: ClaimRecord): string[] {
   if (claim.clientPhone) list.push(claim.clientPhone);
   if (claim.whatsappPhone) list.push(claim.whatsappPhone);
   if (claim.thirdPartyInfo?.phone) list.push(claim.thirdPartyInfo.phone);
+  if (Array.isArray(claim.thirdParties)) {
+    for (const tp of claim.thirdParties) {
+      if (tp?.phone) list.push(tp.phone);
+    }
+  }
   if (Array.isArray(claim.linkedWhatsappContacts)) {
     for (const c of claim.linkedWhatsappContacts) {
       if (c?.phone) list.push(c.phone);
@@ -147,6 +152,7 @@ const INSURER_SYNONYMS: Array<[RegExp, string]> = [
   [/\bita[uú]\s*seguros?\b|\bita[uú]\b/i, 'Itaú Seguros'],
   [/\btokio\s*marine\b|\btokio\b|\btoquio\b/i, 'Tokio Marine'],
   [/\bbradesco\s*seguros?\b|\bbradesco\b/i, 'Bradesco Seguros'],
+  [/\ball\s*seg(?:\s+seguradora|\s+seguros)?\b|\ballseg\b/i, 'Allseg Seguradora'],
   [/\ballianz\b|\balianz\b/i, 'Allianz'],
   [/\bmapfre\b|\bmafre\b/i, 'Mapfre'],
   [/\bhdi\b/i, 'HDI Seguros'],
@@ -495,7 +501,7 @@ export function parseWhatsAppConversation(
   }
 
   if (!suggestedCoverage) {
-    suggestedCoverage = COVERAGES_BY_TYPE[suggestedPolicyType][0];
+    suggestedCoverage = COVERAGES_BY_TYPE[suggestedPolicyType]?.[0] ?? 'Outro';
   }
 
   let autoInvolvement: AutoInvolvement = 'segurado';
@@ -658,10 +664,18 @@ export function findDuplicateClaimCandidates(
 
     // 3. Vehicle Plate match (very strong signal for Auto)
     const claimPlate = (claim.vehiclePlate ?? '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-    const thirdPlate = (claim.thirdPartyInfo?.vehiclePlate ?? '')
-      .replace(/[^a-zA-Z0-9]/g, '')
-      .toUpperCase();
-    if (normPlate.length >= 7 && (normPlate === claimPlate || normPlate === thirdPlate)) {
+    const thirdPlates = new Set<string>();
+    if (claim.thirdPartyInfo?.vehiclePlate) {
+      thirdPlates.add(claim.thirdPartyInfo.vehiclePlate.replace(/[^a-zA-Z0-9]/g, '').toUpperCase());
+    }
+    if (Array.isArray(claim.thirdParties)) {
+      for (const tp of claim.thirdParties) {
+        if (tp?.vehiclePlate) {
+          thirdPlates.add(tp.vehiclePlate.replace(/[^a-zA-Z0-9]/g, '').toUpperCase());
+        }
+      }
+    }
+    if (normPlate.length >= 7 && (normPlate === claimPlate || thirdPlates.has(normPlate))) {
       score += 45;
       reasons.push(`Mesma placa (${normPlate})`);
     }

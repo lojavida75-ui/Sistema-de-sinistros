@@ -9,17 +9,88 @@ import {
   FileText,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  Download,
 } from 'lucide-react';
 import {
-  POLICY_TYPES,
+  type ClaimRecord,
   type PdfFieldKey,
   type PdfFieldMapping,
   type PdfFormTemplate,
   type PolicyType,
+  type PolicyTypeDefinition,
 } from '../types/claims';
 import { PDF_FIELD_KEY_LABELS } from '../data/pdfTemplates';
 import { ALL_INSURER_NAMES } from '../data/insurers';
-import { loadTemplatePdfBytes } from '../utils/pdfFiller';
+import {
+  downloadPdfBytes,
+  generateFilledPdf,
+  loadTemplatePdfBytes,
+} from '../utils/pdfFiller';
+import { getAllPolicyTypeNames } from '../utils/storage';
+
+const SAMPLE_PREVIEW_CLAIM: ClaimRecord = {
+  id: 'preview-sample',
+  protocol: 'SIN-2026-0001',
+  clientId: 'preview-cli',
+  clientName: 'ADELMO PIZZATTO',
+  clientDocumentId: '012.345.678-90',
+  clientPhone: '(46) 99123-4567',
+  clientEmail: 'adelmo.pizzatto@cliente.com.br',
+  insurer: 'Seguros Unimed',
+  insurerClaimNumber: '2026.0048192-01',
+  policyId: 'preview-pol',
+  policyNumber: '03.0014.00055770',
+  policyType: 'Residencial',
+  policyVigenciaStart: '2026-01-10',
+  policyVigenciaEnd: '2027-01-10',
+  coverage: 'Danos Elétricos',
+  occurrenceCause: 'Danos Elétricos',
+  occurrenceDate: '2026-08-15',
+  occurrenceDescription:
+    'Durante forte tempestade com descargas atmosféricas na região de Pato Branco, houve oscilação severa na rede elétrica causando a queima imediata da geladeira Brastemp Frost Free 443L, televisão Samsung 55 polegadas e placa eletrônica do portão automatizado. Técnico local emitiu laudo confirmando dano por surto elétrico na rede.',
+  estimatedLoss: 'R$ 6.850,00',
+  clientAddress: {
+    logradouro: 'RUA TOCANTINS',
+    numero: '1540',
+    complemento: 'APTO 302',
+    bairro: 'CENTRO',
+    cidade: 'PATO BRANCO',
+    estado: 'PR',
+    cep: '85501-010',
+  },
+  riskAddress: {
+    logradouro: 'RUA TOCANTINS',
+    numero: '1540',
+    complemento: 'APTO 302',
+    bairro: 'CENTRO',
+    cidade: 'PATO BRANCO',
+    estado: 'PR',
+    cep: '85501-010',
+  },
+  repairAssistCompany: 'ELETRO SUL ASSISTENCIA TECNICA LTDA',
+  repairAssistContact: 'CARLOS EDUARDO SILVA',
+  repairAssistPhone: '(46) 3225-4410',
+  bankAccount: {
+    accountType: 'corrente',
+    bankName: 'SICREDI',
+    bankCode: '748',
+    agency: '0736',
+    agencyDigit: '0',
+    accountNumber: '45892',
+    accountDigit: '1',
+    holderCpf: '012.345.678-90',
+  },
+  boletoStatus: 'Pago',
+  stage: 'Cliente fez pedido',
+  slaDays: 5,
+  emailSentAt: null,
+  formName: 'Prévia de Formulário',
+  driveFolderPath: '',
+  createdAt: '2026-08-18T12:00:00.000Z',
+  checklist: [],
+  history: [],
+};
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -28,13 +99,16 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 
 interface TemplateMapperViewProps {
   templates: PdfFormTemplate[];
+  policyTypes?: PolicyTypeDefinition[];
   onSaveTemplates: (templates: PdfFormTemplate[]) => void;
 }
 
 export function TemplateMapperView({
   templates,
+  policyTypes,
   onSaveTemplates,
 }: TemplateMapperViewProps) {
+  const policyTypeOptions = getAllPolicyTypeNames(policyTypes);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     templates[0]?.id ?? ''
   );
@@ -46,6 +120,8 @@ export function TemplateMapperView({
   });
   const [selectedFieldKey, setSelectedFieldKey] = useState<PdfFieldKey>('nome_segurado');
   const [multilineNext, setMultilineNext] = useState(false);
+  const [previewFilledMode, setPreviewFilledMode] = useState(false);
+  const [downloadingSample, setDownloadingSample] = useState(false);
 
   // Create new template state
   const [showNewForm, setShowNewForm] = useState(false);
@@ -66,7 +142,9 @@ export function TemplateMapperView({
     async function renderPreview() {
       if (!activeTemplate || !canvasRef.current) return;
       try {
-        const bytes = await loadTemplatePdfBytes(activeTemplate);
+        const bytes = previewFilledMode
+          ? await generateFilledPdf(activeTemplate, SAMPLE_PREVIEW_CLAIM)
+          : await loadTemplatePdfBytes(activeTemplate);
         const doc = await pdfjsLib.getDocument({ data: bytes }).promise;
         if (cancelled) return;
         setTotalPages(doc.numPages);
@@ -95,10 +173,24 @@ export function TemplateMapperView({
     return () => {
       cancelled = true;
     };
-  }, [activeTemplate, pageIndex]);
+  }, [activeTemplate, pageIndex, previewFilledMode]);
+
+  const handleDownloadSampleFilled = async () => {
+    if (!activeTemplate) return;
+    setDownloadingSample(true);
+    try {
+      const filledBytes = await generateFilledPdf(activeTemplate, SAMPLE_PREVIEW_CLAIM);
+      const slug = activeTemplate.id.replace(/[^a-z0-9_-]/gi, '_');
+      downloadPdfBytes(filledBytes, `teste_linhas_${slug}.pdf`);
+    } catch (err) {
+      console.error('Erro ao gerar PDF de teste:', err);
+    } finally {
+      setDownloadingSample(false);
+    }
+  };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!activeTemplate || !canvasRef.current) return;
+    if (previewFilledMode || !activeTemplate || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const relX = (e.clientX - rect.left) / rect.width;
     const relY = (e.clientY - rect.top) / rect.height;
@@ -239,7 +331,7 @@ export function TemplateMapperView({
                     onChange={(e) => setNewType(e.target.value as PolicyType)}
                     className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded"
                   >
-                    {POLICY_TYPES.map((t) => (
+                    {policyTypeOptions.map((t) => (
                       <option key={t} value={t}>
                         {t}
                       </option>
@@ -375,41 +467,68 @@ export function TemplateMapperView({
         )}
       </div>
 
-      {/* Right: Interactive PDF Page Preview with Coordinate Pins */}
+      {/* Right: Interactive PDF Page Preview with Coordinate Pins or Filled Line Test */}
       <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-        <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
-              Prévia Interativa do Formulário
+              {previewFilledMode
+                ? 'Prévia Preenchida (Teste de Linhas e Máscaras)'
+                : 'Prévia Interativa do Formulário'}
             </h3>
             <p className="text-xs text-slate-500">
-              Clique sobre qualquer campo do formulário para posicionar &ldquo;
-              {PDF_FIELD_KEY_LABELS[selectedFieldKey]}&rdquo;.
+              {previewFilledMode
+                ? 'Visualização real do PDF gerado com dados fictícios para conferir alinhamento e limpeza.'
+                : `Clique sobre qualquer campo do formulário para posicionar "${PDF_FIELD_KEY_LABELS[selectedFieldKey]}".`}
             </p>
           </div>
-          {totalPages > 1 && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={pageIndex === 0}
-                onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
-                className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <span className="text-xs font-mono text-slate-700 px-1">
-                Pág. {pageIndex + 1}/{totalPages}
-              </span>
-              <button
-                type="button"
-                disabled={pageIndex >= totalPages - 1}
-                onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
-                className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPreviewFilledMode((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                previewFilledMode
+                  ? 'bg-blue-700 text-white border-blue-700 hover:bg-blue-800'
+                  : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5 shrink-0" />
+              <span>{previewFilledMode ? 'Voltar ao Mapeamento' : 'Prévia Preenchida'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={downloadingSample || !activeTemplate}
+              onClick={() => void handleDownloadSampleFilled()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-white text-slate-800 border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+              title="Baixar PDF preenchido com dados de teste"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>{downloadingSample ? 'Gerando...' : 'Baixar Teste'}</span>
+            </button>
+            {totalPages > 1 && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={pageIndex === 0}
+                  onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+                  className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <span className="text-xs font-mono text-slate-700 px-1 tabular-nums">
+                  Pág. {pageIndex + 1}/{totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={pageIndex >= totalPages - 1}
+                  onClick={() => setPageIndex((p) => Math.min(totalPages - 1, p + 1))}
+                  className="p-1.5 border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-40"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="relative overflow-auto border border-slate-200 rounded bg-slate-100 flex justify-center p-3">
@@ -417,22 +536,25 @@ export function TemplateMapperView({
             <canvas
               ref={canvasRef}
               onClick={handleCanvasClick}
-              className="block cursor-crosshair max-w-full h-auto"
+              className={`block max-w-full h-auto ${
+                previewFilledMode ? 'cursor-default' : 'cursor-crosshair'
+              }`}
             />
-            {/* Render coordinate markers */}
-            {pageFields.map((fld) => {
-              const leftPct = (fld.x / pdfPageSize.width) * 100;
-              const topPct = (1 - fld.y / pdfPageSize.height) * 100;
-              return (
-                <div
-                  key={fld.id}
-                  style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                  className="absolute -translate-y-full pointer-events-none px-1.5 py-0.5 bg-blue-700/90 text-white text-[9px] font-mono rounded-xs whitespace-nowrap"
-                >
-                  {fld.key}
-                </div>
-              );
-            })}
+            {/* Render coordinate markers only in mapping mode */}
+            {!previewFilledMode &&
+              pageFields.map((fld) => {
+                const leftPct = (fld.x / pdfPageSize.width) * 100;
+                const topPct = (1 - fld.y / pdfPageSize.height) * 100;
+                return (
+                  <div
+                    key={fld.id}
+                    style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                    className="absolute -translate-y-full pointer-events-none px-1.5 py-0.5 bg-blue-700/90 text-white text-[9px] font-mono rounded-xs whitespace-nowrap"
+                  >
+                    {fld.key}
+                  </div>
+                );
+              })}
           </div>
         </div>
       </div>

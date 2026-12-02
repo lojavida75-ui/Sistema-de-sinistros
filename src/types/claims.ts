@@ -1,4 +1,6 @@
-export type PolicyType = 'Auto' | 'Residencial' | 'Empresarial' | 'Vida';
+export type BuiltInPolicyType = 'Auto' | 'Residencial' | 'Empresarial' | 'Vida';
+
+export type PolicyType = string;
 
 export type BoletoStatus = 'Pago' | 'Pendente' | 'Não localizado';
 
@@ -19,7 +21,15 @@ export const CLAIM_STAGES: ClaimStage[] = [
   'Pagamento efetivado ou encerrado',
 ];
 
-export const POLICY_TYPES: PolicyType[] = ['Auto', 'Residencial', 'Empresarial', 'Vida'];
+export const POLICY_TYPES: BuiltInPolicyType[] = ['Auto', 'Residencial', 'Empresarial', 'Vida'];
+
+export interface PolicyTypeDefinition {
+  id: string;
+  name: string;
+  workflowTemplateKey: WorkflowTemplateKey;
+  defaultCoverages: string[];
+  isBuiltIn?: boolean;
+}
 
 export type PreliminaryClaimStatus =
   | 'Abertura inicial'
@@ -77,13 +87,63 @@ export interface LinkedWhatsAppContact {
   linkedAt: string;
 }
 
+export interface WorkshopIndication {
+  shopId: string;
+  shopName: string;
+  city?: string;
+  phone?: string;
+  email?: string;
+  cnpj?: string;
+}
+
+export interface WorkshopNotificationRecord {
+  shopId: string;
+  shopName: string;
+  sentAt: string;
+  targets?: string[]; // e.g. ['Segurado (ABC1D23)', 'Terceiro 1 (XYZ9A88)']
+}
+
 export interface ThirdPartyInfo {
+  id?: string;
   name?: string;
   documentId?: string;
   phone?: string;
   vehicleModel?: string;
   vehiclePlate?: string;
+  workshop?: WorkshopIndication;
   notes?: string;
+}
+
+export interface AutoDriverInfo {
+  isInsured: boolean;
+  name?: string;
+  documentId?: string;
+  cnh?: string;
+  relation?: string;
+}
+
+export type AutoDeclarationInvolvementScope = 'all' | 'segurado' | 'com_terceiro' | 'terceiro';
+
+export interface AutoDeclarationProfile {
+  id: string;
+  name: string;
+  description: string;
+  insurer?: string; // Empty or undefined = applies to all insurers
+  involvementScope: AutoDeclarationInvolvementScope;
+  templateText: string;
+  noThirdPartyFallbackText: string;
+  isDefault?: boolean;
+  isBuiltIn?: boolean;
+  updatedAt?: string;
+}
+
+export interface AutoClaimDeclarationData {
+  profileId?: string;
+  profileName?: string;
+  mode: 'profile' | 'manual';
+  renderedText: string;
+  includeInEmail?: boolean;
+  updatedAt: string;
 }
 
 export type FlowQuestionFieldKey =
@@ -276,7 +336,7 @@ export interface WorkflowAutomationConfig {
   templates: Record<WorkflowTemplateKey, WorkflowTemplateConfig>;
 }
 
-export const COVERAGES_BY_TYPE: Record<PolicyType, string[]> = {
+export const COVERAGES_BY_TYPE: Record<string, string[]> = {
   Auto: [
     'Colisão / Compreensiva (Segurado)',
     'Terceiros (RCF-V)',
@@ -327,6 +387,14 @@ export interface BankAccountInfo {
   holderCpf: string;
 }
 
+export interface StoredPolicyDocumentRef {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
+  savedAt: string;
+}
+
 export interface Policy {
   id: string;
   insurer: string;
@@ -336,10 +404,13 @@ export interface Policy {
   vigenciaEnd: string;   // YYYY-MM-DD
   plate?: string;
   vehicleModel?: string;
+  declarationProfileId?: string;
   addressOrRisk?: string;
   riskAddress?: AddressInfo;
   contractedCoverages?: string[];
+  contractedCoverageDetails?: Record<string, string>;
   paymentMethod?: string;
+  policyDocument?: StoredPolicyDocumentRef;
 }
 
 export interface ClientRecord {
@@ -360,15 +431,21 @@ export interface InsurerRule {
   insurer: string;
   policyType: PolicyType;
   coverage: string;
+  applyToAllCoverages?: boolean;
+  customCoverages?: string[];
   slaDays: number;
   formName: string;
   insurerEmail: string;
   checklist: string[];
+  baselineChecklist?: string[];
+  learnedFromClaimsCount?: number;
+  learnedUpdatedAt?: string;
 }
 
 export interface RepairShop {
   id: string;
   name: string;
+  cnpj?: string;
   city: string;
   phone: string;
   email: string;
@@ -379,6 +456,42 @@ export interface ClaimChecklistItem {
   id: string;
   label: string;
   received: boolean;
+}
+
+export type ClaimPendencyStatus = 'sem_pendencias' | 'aberta' | 'parcial' | 'completo';
+
+export type ClaimPendencyItemKind = 'pedido' | 'documento';
+
+export interface ClaimPendencyItem {
+  id: string;
+  label: string;
+  kind: ClaimPendencyItemKind;
+  done: boolean;
+  createdAt: string;
+  doneAt?: string;
+}
+
+export interface ClaimPendenciesTracker {
+  status: ClaimPendencyStatus;
+  summaryText: string;
+  items: ClaimPendencyItem[];
+  updatedAt?: string;
+}
+
+export type ClaimChatTag =
+  | 'acompanhamento'
+  | 'novo_pedido'
+  | 'documento'
+  | 'parcial'
+  | 'completo';
+
+export interface ClaimFollowUpChatEntry {
+  id: string;
+  timestamp: string; // ISO string
+  tag: ClaimChatTag;
+  message: string;
+  actor: string;
+  linkedPendingItemId?: string;
 }
 
 export interface ClaimHistoryEntry {
@@ -457,7 +570,9 @@ export interface ClaimRecord {
   insuredLinkStatus?: 'confirmado' | 'pendente'; // Permite abrir preliminar mesmo antes de confirmar vínculo oficial
   occurrenceType?: string; // Tipo de ocorrência (Danos Elétricos, Granizo, Colisão, etc.)
   autoInvolvement?: AutoInvolvement; // Para Auto: veículo do segurado, terceiro ou ambos
-  thirdPartyInfo?: ThirdPartyInfo; // Dados opcionais de terceiro (Auto), complementáveis depois
+  insuredWorkshop?: WorkshopIndication; // Oficina indicada para o veículo do segurado (Auto)
+  thirdPartyInfo?: ThirdPartyInfo; // Primeiro terceiro (compatibilidade legada)
+  thirdParties?: ThirdPartyInfo[]; // Lista completa de terceiros envolvidos (Auto)
   insurerClaimNumber?: string; // Número oficial do sinistro gerado pela seguradora
   workflow?: ClaimWorkflowState; // Motor automático de etapas e prazos pós-aviso à seguradora
   clientAddress?: AddressInfo;
@@ -472,9 +587,20 @@ export interface ClaimRecord {
   policyVigenciaStart: string;
   policyVigenciaEnd: string;
   vehiclePlate?: string;
+  vehicleModel?: string;
   coverage: string;
+  coverageSubEvents?: string[];
+  coverageCustomLabel?: string;
+  coverageDisplay?: string;
   contractedCoverages?: string[];
+  contractedCoverageDetails?: Record<string, string>;
   occurrenceDate: string; // YYYY-MM-DD
+  occurrenceTime?: string; // HH:mm
+  occurrenceLocation?: string; // Rua / local / referência
+  occurrenceCity?: string; // Cidade / UF do acidente
+  identifiedDamages?: string; // Danos identificados no(s) veículo(s)
+  driverInfo?: AutoDriverInfo; // Condutor no momento do acidente
+  autoDeclaration?: AutoClaimDeclarationData; // Declaração de Sinistro Automotivo
   estimatedLoss?: string;
   occurrenceCause?: string;
   occurrenceDescription?: string;
@@ -492,12 +618,16 @@ export interface ClaimRecord {
     shopName: string;
     sentAt: string;
   } | null;
+  workshopsNotified?: WorkshopNotificationRecord[];
   formName: string;
   driveFolderPath: string;
   driveFolderId?: string;
   driveFiles?: DriveFileRef[];
+  policyDocument?: StoredPolicyDocumentRef;
   linkedEmails?: ClaimEmailRef[];
   checklist: ClaimChecklistItem[];
+  pendenciesTracker?: ClaimPendenciesTracker;
+  followUpChat?: ClaimFollowUpChatEntry[];
   history: ClaimHistoryEntry[];
   createdAt: string;
   notes?: string;
@@ -522,19 +652,30 @@ export interface ParsedDocumentResult {
     modelo_veiculo?: string | null;
   };
   coberturas_contratadas: string[];
+  coberturas_detalhes?: Record<string, string>;
   forma_pagamento: string;
   placa_veiculo: string | null;
+  modelo_veiculo?: string | null;
+  ano_veiculo?: string | null;
   status_pagamento: 'pago' | 'pendente' | 'nao_identificado';
   data_vencimento_ou_pagamento: string | null;
   valor_documento?: string | null;
 }
 
+export interface ParserProfileInfo {
+  id: string;
+  label: string;
+  insurer: string;
+  mode: 'geometric' | 'dedicated' | 'generic';
+}
+
 export interface ParsedDocumentMeta {
   engine: 'local';
-  profileId: 'ezze' | 'zurich' | 'pottencial' | 'mapfre' | 'generic-br';
+  profileId: string;
   profileLabel: string;
   elapsedMs: number;
   pagesRead: number;
+  addressReplacedFromRisk?: boolean;
 }
 
 export type PdfFieldKey =
@@ -542,6 +683,8 @@ export type PdfFieldKey =
   | 'qualidade_declarante'
   | 'cpf_cnpj'
   | 'telefone_segurado'
+  | 'telefone_ddd'
+  | 'telefone_numero'
   | 'email_segurado'
   | 'numero_sinistro'
   | 'numero_apolice'
@@ -565,8 +708,11 @@ export type PdfFieldKey =
   | 'data_ocorrencia_ano'
   | 'data_hoje_dia'
   | 'data_hoje_mes'
+  | 'data_hoje_mes_extenso'
   | 'data_hoje_ano'
   | 'declaracao_sem_outro_seguro_x'
+  | 'recebido_por_segurado_x'
+  | 'pep_nao_x'
   | 'estimativa_prejuizo'
   | 'causa_evento'
   | 'descricao_fato'
@@ -600,6 +746,14 @@ export type PdfFieldKey =
   | 'banco_conta_completa'
   | 'banco_titular_cpf';
 
+export interface PdfRedactionRect {
+  page: number; // 0-indexed
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface PdfFieldMapping {
   id: string;
   key: PdfFieldKey;
@@ -611,6 +765,7 @@ export interface PdfFieldMapping {
   fontSize?: number;
   multiline?: boolean;
   lineHeight?: number;
+  maxLines?: number;
   acroFieldName?: string;
   acroFieldType?: 'text' | 'checkbox';
 }
@@ -624,12 +779,15 @@ export interface PdfFormTemplate {
   customPdfBase64?: string; // Uploaded PDF base64 for other insurers
   driveFileId?: string;
   isBuiltIn?: boolean;
+  redactions?: PdfRedactionRect[];
   fields: PdfFieldMapping[];
 }
 
 export type ActiveTab =
   | 'dashboard'
+  | 'crisis-openings'
   | 'agenda'
+  | 'reports'
   | 'emails'
   | 'archiver'
   | 'pdf-reader'
@@ -637,14 +795,79 @@ export type ActiveTab =
   | 'extensions'
   | 'backup';
 
+export interface CrisisOpeningPreset {
+  occurrenceType: string;
+  policyType: PolicyType;
+  occurrenceDate: string; // YYYY-MM-DD (ex: dia 10)
+  occurrenceTime: string; // HH:mm
+  noticeDate: string; // YYYY-MM-DD
+}
+
+export interface CrisisOpeningRow {
+  id: string;
+  clientId?: string;
+  clientName: string;
+  clientPhone?: string;
+  clientEmail?: string;
+  clientDocumentId?: string;
+  insurer: string;
+  policyType: PolicyType;
+  policyNumber?: string;
+  occurrenceType: string;
+  occurrenceDate: string;
+  occurrenceTime: string;
+  boletoStatus: BoletoStatus; // Sempre inicia como 'Pendente' (Em aberto) até habilitar como 'Pago'
+  insurerClaimNumber: string;
+  notes: string;
+  createdClaimId?: string;
+  createdProtocol?: string;
+  createdAt?: string;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface CrisisOnlineUser {
+  clientId: string;
+  name: string;
+  color: string;
+  joinedAt: string;
+  activeCell?: { rowId: string; field: string } | null;
+}
+
+export type EmlBodyFormat = 'plain' | 'html';
+
+export interface EmlPatternConfig {
+  fromName: string;
+  fromEmail: string;
+  defaultCc: string;
+  replyTo: string;
+  markAsUnsentDraft: boolean;
+  bodyFormat: EmlBodyFormat;
+  fileNamePattern: string;
+  signature: string;
+  openingSubjectTemplate: string;
+  openingBodyTemplate: string;
+  slaFollowupSubjectTemplate: string;
+  slaFollowupBodyTemplate: string;
+  complementaryDocsSubjectTemplate: string;
+  complementaryDocsBodyTemplate: string;
+  clientPendingDocsSubjectTemplate: string;
+  clientPendingDocsBodyTemplate: string;
+  customSubjectTemplate: string;
+  customBodyTemplate: string;
+}
+
 export interface BackupDataBundle {
   claims: ClaimRecord[];
   rules: InsurerRule[];
   clients: ClientRecord[];
   shops: RepairShop[];
   templates: PdfFormTemplate[];
+  policyTypes?: PolicyTypeDefinition[];
   flowQuestionsConfig?: FlowQuestionsConfig;
   workflowConfig?: WorkflowAutomationConfig;
+  emlConfig?: EmlPatternConfig;
+  autoDeclarationProfiles?: AutoDeclarationProfile[];
 }
 
 export interface BackupRecordCounts {

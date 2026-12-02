@@ -19,6 +19,7 @@ import {
 import {
   WORKFLOW_STATUSES,
   type ClaimRecord,
+  type PolicyTypeDefinition,
   type WorkflowAutomationConfig,
   type WorkflowStatus,
   type WorkflowStep,
@@ -51,6 +52,7 @@ import { WorkflowChargeModal } from './WorkflowChargeModal';
 interface ClaimWorkflowTabProps {
   claim: ClaimRecord;
   config: WorkflowAutomationConfig;
+  policyTypes?: PolicyTypeDefinition[];
   onUpdateClaim: (updated: ClaimRecord) => void;
   onOpenWorkflowSettings?: () => void;
   onDownloadClaimEml?: () => Promise<void> | void;
@@ -75,6 +77,7 @@ export function getWorkflowStatusTone(status: WorkflowStatus): string {
 export function ClaimWorkflowTab({
   claim,
   config,
+  policyTypes,
   onUpdateClaim,
   onOpenWorkflowSettings,
   onDownloadClaimEml,
@@ -88,7 +91,7 @@ export function ClaimWorkflowTab({
   const [noticeDate, setNoticeDate] = useState(todayYmd);
   const [claimNumberInput, setClaimNumberInput] = useState(claim.insurerClaimNumber ?? '');
   const [templateKey, setTemplateKey] = useState<WorkflowTemplateKey>(
-    resolveTemplateKeyForPolicyType(claim.policyType)
+    resolveTemplateKeyForPolicyType(claim.policyType, policyTypes)
   );
   const [responsibleInput, setResponsibleInput] = useState(config.defaultResponsible);
   const [startAsIndefinite, setStartAsIndefinite] = useState(false);
@@ -147,7 +150,7 @@ export function ClaimWorkflowTab({
     setClaimNumberInput(claim.insurerClaimNumber ?? '');
     setEditClaimNumber(claim.insurerClaimNumber ?? '');
     setTemplateKey(
-      claim.workflow?.templateKey ?? resolveTemplateKeyForPolicyType(claim.policyType)
+      claim.workflow?.templateKey ?? resolveTemplateKeyForPolicyType(claim.policyType, policyTypes)
     );
     setEditNoticeDateValue(claim.workflow?.insurerNotifiedAt ?? todayYmd);
     setIndefEnabled(Boolean(claim.workflow?.indefiniteDeadline.enabled));
@@ -167,7 +170,7 @@ export function ClaimWorkflowTab({
     setShowReturnInput(false);
     setMarkExternalEmailSent(!claim.emailSentAt);
     setAutoDownloadEmlInit(true);
-  }, [claim.id, claim.emailSentAt, claim.insurerClaimNumber, claim.policyType, claim.workflow?.insurerNotifiedAt, claim.workflow?.templateKey, claim.workflow?.indefiniteDeadline.enabled, claim.workflow?.indefiniteDeadline.nextChargeDate, claim.workflow?.indefiniteDeadline.intervalDays, claim.workflow?.indefiniteDeadline.notes, config.defaultIndefiniteIntervalDays, todayYmd]);
+  }, [claim.id, claim.emailSentAt, claim.insurerClaimNumber, claim.policyType, claim.workflow?.insurerNotifiedAt, claim.workflow?.templateKey, claim.workflow?.indefiniteDeadline.enabled, claim.workflow?.indefiniteDeadline.nextChargeDate, claim.workflow?.indefiniteDeadline.intervalDays, claim.workflow?.indefiniteDeadline.notes, config.defaultIndefiniteIntervalDays, policyTypes, todayYmd]);
 
   const flash = (msg: string) => {
     setFeedback(msg);
@@ -192,6 +195,7 @@ export function ClaimWorkflowTab({
         indefiniteNotes: indefNotesInit,
         externalEmailSent: !claim.emailSentAt && markExternalEmailSent,
         externalEmailChannel: externalChannelInit,
+        policyTypes,
       },
       config
     );

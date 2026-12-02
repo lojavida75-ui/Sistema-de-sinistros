@@ -1,11 +1,13 @@
 import type {
   ClaimEmailRef,
   ClaimRecord,
+  EmlBodyFormat,
+  EmlPatternConfig,
   InsurerRule,
   UnifiedEmailMessage,
 } from '../types/claims';
-import { formatDateBR } from '../utils/storage';
-import { DEFAULT_CLAIM_OPENING_EMAIL } from '../data/insurers';
+import { loadEmlPatternConfig } from '../utils/storage';
+import { buildClaimTabEmailFromConfig } from '../utils/emlTemplates';
 
 export function toClaimEmailRef(msg: UnifiedEmailMessage): ClaimEmailRef {
   return {
@@ -146,97 +148,11 @@ export type ClaimEmailTemplateKind =
 export function buildClaimEmailTemplate(
   kind: ClaimEmailTemplateKind,
   claim: ClaimRecord,
-  fallbackInsurerEmail?: string
-): { to: string; subject: string; body: string } {
-  const insurerTo = claim.emailRecipient || fallbackInsurerEmail || DEFAULT_CLAIM_OPENING_EMAIL;
-  const pendingDocs = claim.checklist.filter((i) => !i.received).map((i) => i.label);
-  const receivedDocs = claim.checklist.filter((i) => i.received).map((i) => i.label);
-
-  if (kind === 'sla_followup') {
-    return {
-      to: insurerTo,
-      subject: `Cobrança de retorno / Posição de sinistro — ${claim.protocol} | ${claim.clientName}`,
-      body: [
-        `Prezados (${claim.insurer}),`,
-        '',
-        `Solicitamos atualização e posicionamento referente ao processo de sinistro abaixo:`,
-        '',
-        `• Protocolo Corretora: ${claim.protocol}`,
-        `• Segurado: ${claim.clientName}${claim.clientDocumentId ? ` (CPF/CNPJ: ${claim.clientDocumentId})` : ''}`,
-        `• Apólice: ${claim.policyNumber} (${claim.policyType} — ${claim.coverage})`,
-        `• Data da Ocorrência: ${formatDateBR(claim.occurrenceDate)}`,
-        `• Etapa Atual: ${claim.stage}`,
-        '',
-        `Aguardamos retorno com a posição atualizada, número de sinistro da companhia ou eventuais pendências.`,
-        '',
-        'Atenciosamente,',
-        'Equipe de Sinistros — Dilamar Corretora de Seguros',
-      ].join('\n'),
-    };
-  }
-
-  if (kind === 'complementary_docs') {
-    return {
-      to: insurerTo,
-      subject: `Envio de documentos complementares — ${claim.protocol} | ${claim.clientName}`,
-      body: [
-        `Prezados (${claim.insurer}),`,
-        '',
-        `Encaminhamos os documentos complementares referentes ao sinistro abaixo para análise e prosseguimento:`,
-        '',
-        `• Protocolo Corretora: ${claim.protocol}`,
-        `• Segurado: ${claim.clientName}`,
-        `• Apólice: ${claim.policyNumber} (${claim.policyType} — ${claim.coverage})`,
-        receivedDocs.length > 0
-          ? `• Documentos conferidos até o momento: ${receivedDocs.join(', ')}`
-          : '',
-        '',
-        'Por gentileza, confirmar o recebimento e informar o próximo prazo de retorno.',
-        '',
-        'Atenciosamente,',
-        'Equipe de Sinistros — Dilamar Corretora de Seguros',
-      ]
-        .filter((line) => line !== undefined)
-        .join('\n'),
-    };
-  }
-
-  if (kind === 'client_pending_docs') {
-    const pendingLines =
-      pendingDocs.length > 0
-        ? pendingDocs.map((d) => `- ${d}`).join('\n')
-        : '- Documentação complementar solicitada pela seguradora';
-    return {
-      to: claim.clientEmail || '',
-      subject: `Documentos pendentes para andamento do sinistro ${claim.protocol}`,
-      body: [
-        `Olá ${claim.clientName},`,
-        '',
-        `Para darmos continuidade à análise do seu sinistro (${claim.insurer} — ${claim.coverage}, protocolo ${claim.protocol}), precisamos que nos envie os itens abaixo:`,
-        '',
-        pendingLines,
-        '',
-        'Você pode responder diretamente a este e-mail com os anexos ou enviar pelo nosso WhatsApp de sinistros.',
-        '',
-        'Atenciosamente,',
-        'Equipe de Sinistros — Dilamar Corretora de Seguros',
-      ].join('\n'),
-    };
-  }
-
-  return {
-    to: insurerTo || claim.clientEmail || '',
-    subject: `Sinistro ${claim.protocol} — ${claim.clientName} (${claim.insurer})`,
-    body: [
-      `Prezados,`,
-      '',
-      `Referente ao sinistro ${claim.protocol} (${claim.clientName} — Apólice ${claim.policyNumber}):`,
-      '',
-      '',
-      'Atenciosamente,',
-      'Equipe de Sinistros — Dilamar Corretora de Seguros',
-    ].join('\n'),
-  };
+  fallbackInsurerEmail?: string,
+  emlConfig?: EmlPatternConfig
+): { to: string; subject: string; body: string; fileName: string } {
+  const resolvedConfig = emlConfig ?? loadEmlPatternConfig();
+  return buildClaimTabEmailFromConfig(kind, claim, fallbackInsurerEmail, resolvedConfig);
 }
 
 export function formatEmailSize(bytes?: number): string {
@@ -283,61 +199,202 @@ function wrapBase64Lines(b64: string): string {
   return lines.join('\r\n');
 }
 
+function encodeMimeUtf8Word(text: string): string {
+  const clean = text.replace(/[\r\n]+/g, ' ').trim();
+  if (!clean) return '';
+  return `=?utf-8?B?${bytesToBase64(new TextEncoder().encode(clean))}?=`;
+}
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildHtmlEmailBody(plainText: string): string {
+  const normalized = plainText.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const htmlLines = lines.map((line) => {
+    if (!line.trim()) return '<div style="height: 10px;"></div>';
+    if (line.trim().startsWith('• ')) {
+      const content = escapeHtmlText(line.trim().slice(2));
+      const colonIdx = content.indexOf(':');
+      if (colonIdx > 0 && colonIdx < 48) {
+        const label = content.slice(0, colonIdx + 1);
+        const value = content.slice(colonIdx + 1);
+        return `<div style="margin: 2px 0;">&bull; <strong>${label}</strong>${value}</div>`;
+      }
+      return `<div style="margin: 2px 0;">&bull; ${content}</div>`;
+    }
+    return `<div style="margin: 2px 0;">${escapeHtmlText(line)}</div>`;
+  });
+
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="pt-BR">',
+    '<head><meta charset="UTF-8"></head>',
+    '<body style="margin:0;padding:0;font-family:Calibri,Arial,Helvetica,sans-serif;font-size:11pt;line-height:1.5;color:#1e293b;">',
+    `<div style="font-family:Calibri,Arial,Helvetica,sans-serif;font-size:11pt;line-height:1.5;color:#1e293b;">${htmlLines.join('')}</div>`,
+    '</body>',
+    '</html>',
+  ].join('');
+}
+
+export function buildEmlRawContent(payload: {
+  to: string;
+  cc?: string;
+  fromName?: string;
+  fromEmail?: string;
+  replyTo?: string;
+  markAsUnsentDraft?: boolean;
+  bodyFormat?: EmlBodyFormat;
+  subject: string;
+  bodyText: string;
+  attachments?: Array<{ name: string; mimeType: string; bytes: Uint8Array }>;
+  emlConfig?: EmlPatternConfig;
+}): string {
+  const cfg = payload.emlConfig ?? loadEmlPatternConfig();
+  const safeTo = payload.to.replace(/[\r\n]+/g, ' ').trim();
+  const safeCc = (payload.cc ?? cfg.defaultCc ?? '').replace(/[\r\n]+/g, ' ').trim();
+  const safeReplyTo = (payload.replyTo ?? cfg.replyTo ?? '').replace(/[\r\n]+/g, ' ').trim();
+  const safeFromEmail = (payload.fromEmail ?? cfg.fromEmail ?? '').replace(/[\r\n]+/g, ' ').trim();
+  const safeFromName = (payload.fromName ?? cfg.fromName ?? '').replace(/[\r\n]+/g, ' ').trim();
+  const markAsUnsent = payload.markAsUnsentDraft ?? cfg.markAsUnsentDraft;
+  const bodyFormat: EmlBodyFormat = payload.bodyFormat ?? cfg.bodyFormat ?? 'plain';
+  const encodedSubject = encodeMimeUtf8Word(payload.subject);
+  const attachments = payload.attachments ?? [];
+
+  const normalizedBody = payload.bodyText.replace(/\r?\n/g, '\r\n');
+  const plainB64 = wrapBase64Lines(bytesToBase64(new TextEncoder().encode(normalizedBody)));
+
+  const headers: string[] = [];
+  if (markAsUnsent) {
+    headers.push('X-Unsent: 1');
+  }
+  headers.push(`Date: ${new Date().toUTCString()}`);
+  if (safeFromEmail) {
+    headers.push(
+      safeFromName
+        ? `From: ${encodeMimeUtf8Word(safeFromName)} <${safeFromEmail}>`
+        : `From: <${safeFromEmail}>`
+    );
+  }
+  headers.push(`To: ${safeTo}`);
+  if (safeCc) {
+    headers.push(`Cc: ${safeCc}`);
+  }
+  if (safeReplyTo) {
+    headers.push(`Reply-To: ${safeReplyTo}`);
+  }
+  headers.push(`Subject: ${encodedSubject}`);
+  headers.push('MIME-Version: 1.0');
+
+  const stamp = Date.now();
+
+  if (attachments.length === 0) {
+    if (bodyFormat === 'plain') {
+      return [
+        ...headers,
+        'Content-Type: text/plain; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        plainB64,
+      ].join('\r\n');
+    }
+
+    const altBoundary = `sf_alt_${stamp}`;
+    const htmlB64 = wrapBase64Lines(
+      bytesToBase64(new TextEncoder().encode(buildHtmlEmailBody(normalizedBody)))
+    );
+    return [
+      ...headers,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      '',
+      `--${altBoundary}`,
+      'Content-Type: text/plain; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      plainB64,
+      `--${altBoundary}`,
+      'Content-Type: text/html; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      htmlB64,
+      `--${altBoundary}--`,
+      '',
+    ].join('\r\n');
+  }
+
+  const mixedBoundary = `sf_outlook2019_${stamp}`;
+  const parts: string[] = [
+    ...headers,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+    '',
+  ];
+
+  if (bodyFormat === 'plain') {
+    parts.push(
+      `--${mixedBoundary}`,
+      'Content-Type: text/plain; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      plainB64
+    );
+  } else {
+    const altBoundary = `sf_alt_${stamp}`;
+    const htmlB64 = wrapBase64Lines(
+      bytesToBase64(new TextEncoder().encode(buildHtmlEmailBody(normalizedBody)))
+    );
+    parts.push(
+      `--${mixedBoundary}`,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      '',
+      `--${altBoundary}`,
+      'Content-Type: text/plain; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      plainB64,
+      `--${altBoundary}`,
+      'Content-Type: text/html; charset="UTF-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      htmlB64,
+      `--${altBoundary}--`
+    );
+  }
+
+  for (const att of attachments) {
+    const cleanName = att.name.replace(/[\r\n"]/g, '_');
+    parts.push(
+      `--${mixedBoundary}`,
+      `Content-Type: ${att.mimeType || 'application/octet-stream'}; name="${cleanName}"`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: attachment; filename="${cleanName}"`,
+      '',
+      wrapBase64Lines(bytesToBase64(att.bytes))
+    );
+  }
+  parts.push(`--${mixedBoundary}--`, '');
+  return parts.join('\r\n');
+}
+
 export function downloadOutlook2019EmlDraft(payload: {
   to: string;
+  cc?: string;
+  fromName?: string;
+  fromEmail?: string;
+  replyTo?: string;
+  markAsUnsentDraft?: boolean;
+  bodyFormat?: EmlBodyFormat;
   subject: string;
   bodyText: string;
   fileName?: string;
   attachments?: Array<{ name: string; mimeType: string; bytes: Uint8Array }>;
+  emlConfig?: EmlPatternConfig;
 }): void {
-  const safeTo = payload.to.replace(/[\r\n]+/g, ' ').trim();
-  const safeSubject = payload.subject.replace(/[\r\n]+/g, ' ').trim();
-  const encodedSubject = `=?utf-8?B?${bytesToBase64(new TextEncoder().encode(safeSubject))}?=`;
-  const attachments = payload.attachments ?? [];
-
-  let emlContent = '';
-  if (attachments.length === 0) {
-    emlContent = [
-      'X-Unsent: 1',
-      `To: ${safeTo}`,
-      `Subject: ${encodedSubject}`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/plain; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      wrapBase64Lines(bytesToBase64(new TextEncoder().encode(payload.bodyText))),
-    ].join('\r\n');
-  } else {
-    const boundary = `sf_outlook2019_${Date.now()}`;
-    const parts: string[] = [
-      'X-Unsent: 1',
-      `To: ${safeTo}`,
-      `Subject: ${encodedSubject}`,
-      'MIME-Version: 1.0',
-      `Content-Type: multipart/mixed; boundary="${boundary}"`,
-      '',
-      `--${boundary}`,
-      'Content-Type: text/plain; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      wrapBase64Lines(bytesToBase64(new TextEncoder().encode(payload.bodyText))),
-    ];
-
-    for (const att of attachments) {
-      const cleanName = att.name.replace(/[\r\n"]/g, '_');
-      parts.push(
-        `--${boundary}`,
-        `Content-Type: ${att.mimeType || 'application/octet-stream'}; name="${cleanName}"`,
-        'Content-Transfer-Encoding: base64',
-        `Content-Disposition: attachment; filename="${cleanName}"`,
-        '',
-        wrapBase64Lines(bytesToBase64(att.bytes))
-      );
-    }
-    parts.push(`--${boundary}--`, '');
-    emlContent = parts.join('\r\n');
-  }
-
+  const emlContent = buildEmlRawContent(payload);
   const bytes = new TextEncoder().encode(emlContent);
   const name =
     payload.fileName?.replace(/[^a-zA-Z0-9._-]/g, '_') ||

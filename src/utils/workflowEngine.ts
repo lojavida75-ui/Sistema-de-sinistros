@@ -4,6 +4,7 @@ import type {
   ClaimRecord,
   ClaimWorkflowState,
   PolicyType,
+  PolicyTypeDefinition,
   WorkflowAutomationConfig,
   WorkflowStatus,
   WorkflowStep,
@@ -299,9 +300,30 @@ export const DEFAULT_WORKFLOW_CONFIG: WorkflowAutomationConfig = {
   },
 };
 
-export function resolveTemplateKeyForPolicyType(policyType: PolicyType): WorkflowTemplateKey {
-  if (policyType === 'Auto') return 'auto';
-  if (policyType === 'Residencial') return 'residencial';
+export function resolveTemplateKeyForPolicyType(
+  policyType: PolicyType,
+  policyTypes?: PolicyTypeDefinition[]
+): WorkflowTemplateKey {
+  const normalized = (policyType ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+  if (policyTypes && policyTypes.length > 0) {
+    const matched = policyTypes.find(
+      (pt) =>
+        pt.name
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .trim() === normalized
+    );
+    if (matched) return matched.workflowTemplateKey;
+  }
+
+  if (normalized === 'auto') return 'auto';
+  if (normalized === 'residencial') return 'residencial';
   return 'generico';
 }
 
@@ -453,13 +475,15 @@ export function registerInsurerNotice(
     indefiniteNotes?: string;
     externalEmailSent?: boolean;
     externalEmailChannel?: string;
+    policyTypes?: PolicyTypeDefinition[];
   },
   config: WorkflowAutomationConfig
 ): ClaimRecord {
   const nowIso = new Date().toISOString();
   const noticeDate = isValidYmd(params.noticeDate) ? params.noticeDate.slice(0, 10) : getTodayYmd();
   const cleanNumber = (params.insurerClaimNumber ?? claim.insurerClaimNumber ?? '').trim();
-  const templateKey = params.templateKey ?? resolveTemplateKeyForPolicyType(claim.policyType);
+  const templateKey =
+    params.templateKey ?? resolveTemplateKeyForPolicyType(claim.policyType, params.policyTypes);
   const responsible = (params.responsible || config.defaultResponsible || 'Operador Corretora').trim();
   const template = config.templates[templateKey] ?? config.templates.generico;
 

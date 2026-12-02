@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { X, Copy, Check, MessageCircle, Mail, Send, CalendarClock } from 'lucide-react';
+import { X, Copy, Check, MessageCircle, Mail, Send, CalendarClock, Download } from 'lucide-react';
 import type {
   ChargeChannel,
   ChargeTarget,
@@ -9,6 +9,9 @@ import type {
 } from '../types/claims';
 import { addDaysYmd, buildChargeMessages, formatYmdBR, getTodayYmd } from '../utils/workflowEngine';
 import { DEFAULT_CLAIM_OPENING_EMAIL } from '../data/insurers';
+import { downloadOutlook2019EmlDraft } from '../services/emailHelpers';
+import { loadEmlPatternConfig } from '../utils/storage';
+import { buildClaimRecordVariables, formatEmlFileName } from '../utils/emlTemplates';
 
 interface WorkflowChargeModalProps {
   isOpen: boolean;
@@ -293,6 +296,34 @@ export function WorkflowChargeModal({
                         <span>Copiar E-mail</span>
                       </>
                     )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const emlCfg = loadEmlPatternConfig();
+                      const recipient =
+                        target === 'seguradora'
+                          ? claim.emailRecipient || DEFAULT_CLAIM_OPENING_EMAIL
+                          : target === 'cliente'
+                          ? claim.clientEmail || ''
+                          : '';
+                      const fileName = formatEmlFileName(
+                        emlCfg.fileNamePattern,
+                        buildClaimRecordVariables(claim, emlCfg),
+                        `Cobranca_${claim.protocol}_Outlook2019.eml`
+                      );
+                      downloadOutlook2019EmlDraft({
+                        to: recipient,
+                        subject: emailSubject,
+                        bodyText: emailBody,
+                        fileName,
+                        emlConfig: emlCfg,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-blue-700" />
+                    <span>Baixar .eml</span>
                   </button>
                   <a
                     href={dynamicMailtoUrl || currentLinks.mailtoUrl}

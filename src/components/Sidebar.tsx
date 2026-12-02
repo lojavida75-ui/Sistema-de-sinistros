@@ -16,6 +16,8 @@ import {
   Mail,
   FolderArchive,
   CalendarClock,
+  BarChart3,
+  CloudLightning,
 } from 'lucide-react';
 import type { ActiveTab, BoletoStatus, ClientRecord } from '../types/claims';
 import { BoletoStatusBadge } from './StatusText';
@@ -103,12 +105,14 @@ export function Sidebar({
     count?: number;
   }> = [
     { id: 'dashboard', label: 'Painel de Sinistros', icon: LayoutGrid },
+    { id: 'crisis-openings', label: 'Aberturas (Crise)', icon: CloudLightning },
     {
       id: 'agenda',
       label: 'Agenda & Prazos',
       icon: CalendarClock,
       count: agendaUrgentCount > 0 ? agendaUrgentCount : undefined,
     },
+    { id: 'reports', label: 'Relatórios', icon: BarChart3 },
     { id: 'emails', label: 'Central de E-mails', icon: Mail },
     { id: 'archiver', label: 'Arquivador WhatsApp', icon: FolderArchive },
     { id: 'pdf-reader', label: 'Leitor de Apólice & Boleto', icon: FileScan },
